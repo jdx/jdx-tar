@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.1.4](https://github.com/jdx/jdx-tar/compare/v1.1.3...v1.1.4) - 2026-12-11
+
+### Fixed
+
+- *(unpack)* stop using filetime calls deprecated on Rust 1.99 ([#51](https://github.com/jdx/jdx-tar/pull/51))
+
+### Other
+
+- *(deps)* update release-plz/action action to v0.5.149 ([#54](https://github.com/jdx/jdx-tar/pull/54))
+- *(deps)* lock file maintenance ([#53](https://github.com/jdx/jdx-tar/pull/53))
+- add GitHub Actions workflow lockfile
+- *(deps)* lock file maintenance ([#50](https://github.com/jdx/jdx-tar/pull/50))
+
 ## [1.1.3](https://github.com/jdx/jdx-tar/compare/v1.1.2...v1.1.3) - 2026-11-21
 
 ### Fixed
