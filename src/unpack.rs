@@ -295,9 +295,9 @@ pub(super) fn unpack_archive<R: Read>(
         if let Some(callback) = opts.on_entry.as_mut() {
             callback(&EntryInfo {
                 path: original.clone(),
-                entry_type: entry.kind,
-                size: entry.logical_size,
-                sparse: entry.sparse.is_some(),
+                entry_type: entry.meta.kind,
+                size: entry.meta.logical_size,
+                sparse: entry.meta.sparse.is_some(),
             });
             root_identity.check(&root)?;
         }
@@ -317,7 +317,7 @@ pub(super) fn unpack_archive<R: Read>(
             continue;
         }
         if matches!(
-            entry.kind,
+            entry.meta.kind,
             EntryType::CharDevice | EntryType::BlockDevice | EntryType::Fifo
         ) {
             summary.skipped.push(SkippedEntry {
@@ -327,7 +327,7 @@ pub(super) fn unpack_archive<R: Read>(
             continue;
         }
         let output = root.join(&relative);
-        if matches!(entry.kind, EntryType::Hardlink | EntryType::Symlink)
+        if matches!(entry.meta.kind, EntryType::Hardlink | EntryType::Symlink)
             && skip_existing_output(&root, &relative, opts.overwrite)?
         {
             summary.skipped.push(SkippedEntry {
@@ -336,7 +336,7 @@ pub(super) fn unpack_archive<R: Read>(
             });
             continue;
         }
-        let hardlink_source = if entry.kind == EntryType::Hardlink {
+        let hardlink_source = if entry.meta.kind == EntryType::Hardlink {
             Some(preflight_hardlink_source(
                 &entry,
                 &root,
@@ -347,15 +347,15 @@ pub(super) fn unpack_archive<R: Read>(
             None
         };
         validate_mtime_before_output(
-            entry.kind,
-            entry.header.mtime,
-            opts.preserve_mtime && entry.header.has_mtime(),
+            entry.meta.kind,
+            entry.meta.header.mtime,
+            opts.preserve_mtime && entry.meta.header.has_mtime(),
             &output,
             opts.overwrite,
         )?;
-        if entry.kind == EntryType::File
-            && entry.sparse.is_some()
-            && entry.logical_size > i64::MAX as u64
+        if entry.meta.kind == EntryType::File
+            && entry.meta.sparse.is_some()
+            && entry.meta.logical_size > i64::MAX as u64
             && (opts.overwrite || fs::symlink_metadata(&output).is_err())
         {
             return Err(invalid(
@@ -363,7 +363,7 @@ pub(super) fn unpack_archive<R: Read>(
             ));
         }
         ensure_safe_parents(&root, &relative)?;
-        match entry.kind {
+        match entry.meta.kind {
             EntryType::Directory => {
                 if output.exists() && fs::symlink_metadata(&output)?.file_type().is_symlink() {
                     return Err(invalid("archive directory collides with symlink"));
@@ -371,8 +371,12 @@ pub(super) fn unpack_archive<R: Read>(
                 fs::create_dir_all(&output)?;
                 deferred_dirs.push(DeferredDirectory::new(
                     output,
-                    entry.header.mode,
-                    entry.header.has_mtime().then_some(entry.header.mtime),
+                    entry.meta.header.mode,
+                    entry
+                        .meta
+                        .header
+                        .has_mtime()
+                        .then_some(entry.meta.header.mtime),
                 )?);
                 summary.dirs += 1;
             }
@@ -388,7 +392,7 @@ pub(super) fn unpack_archive<R: Read>(
                     .write(true)
                     .create_new(true)
                     .open(&output)?;
-                if entry.sparse.is_some() {
+                if entry.meta.sparse.is_some() {
                     entry.copy_sparse_to(&mut file, &mut progress)?;
                     summary.sparse_files += 1;
                 } else {
@@ -405,15 +409,16 @@ pub(super) fn unpack_archive<R: Read>(
                 root_identity.check(&root)?;
                 apply_file_metadata(
                     &file,
-                    entry.header.mode,
-                    entry.header.mtime,
+                    entry.meta.header.mode,
+                    entry.meta.header.mtime,
                     preserve_permissions,
-                    preserve_mtime && entry.header.has_mtime(),
+                    preserve_mtime && entry.meta.header.has_mtime(),
                 )?;
                 summary.files += 1;
             }
             EntryType::Symlink => {
                 let target = entry
+                    .meta
                     .header
                     .link_name()
                     .ok_or_else(|| invalid("symlink lacks target"))?;
@@ -467,7 +472,7 @@ pub(super) fn unpack_archive<R: Read>(
     }
     root_identity.check(&root)?;
     apply_deferred_directory_metadata(deferred_dirs, preserve_permissions, preserve_mtime)?;
-    progress.boundary(archive.state.borrow().raw_bytes)?;
+    progress.boundary(archive.state.borrow().parser.raw())?;
     Ok(summary)
 }
 
@@ -497,9 +502,9 @@ pub(super) fn unpack_entry<R: Read>(
     if let Some(callback) = opts.on_entry.as_mut() {
         callback(&EntryInfo {
             path: original.clone(),
-            entry_type: entry.kind,
-            size: entry.logical_size,
-            sparse: entry.sparse.is_some(),
+            entry_type: entry.meta.kind,
+            size: entry.meta.logical_size,
+            sparse: entry.meta.sparse.is_some(),
         });
         root_identity.check(root)?;
     }
@@ -525,7 +530,7 @@ pub(super) fn unpack_entry<R: Read>(
         return Ok(summary);
     }
     if matches!(
-        entry.kind,
+        entry.meta.kind,
         EntryType::CharDevice | EntryType::BlockDevice | EntryType::Fifo
     ) {
         summary.skipped.push(SkippedEntry {
@@ -535,7 +540,7 @@ pub(super) fn unpack_entry<R: Read>(
         return Ok(summary);
     }
     let output = root.join(&relative);
-    if matches!(entry.kind, EntryType::Hardlink | EntryType::Symlink)
+    if matches!(entry.meta.kind, EntryType::Hardlink | EntryType::Symlink)
         && skip_existing_output(root, &relative, opts.overwrite)?
     {
         summary.skipped.push(SkippedEntry {
@@ -544,7 +549,7 @@ pub(super) fn unpack_entry<R: Read>(
         });
         return Ok(summary);
     }
-    let hardlink_source = if entry.kind == EntryType::Hardlink {
+    let hardlink_source = if entry.meta.kind == EntryType::Hardlink {
         Some(preflight_hardlink_source(
             entry,
             root,
@@ -555,15 +560,15 @@ pub(super) fn unpack_entry<R: Read>(
         None
     };
     validate_mtime_before_output(
-        entry.kind,
-        entry.header.mtime,
-        opts.preserve_mtime && entry.header.has_mtime(),
+        entry.meta.kind,
+        entry.meta.header.mtime,
+        opts.preserve_mtime && entry.meta.header.has_mtime(),
         &output,
         opts.overwrite,
     )?;
-    if entry.kind == EntryType::File
-        && entry.sparse.is_some()
-        && entry.logical_size > i64::MAX as u64
+    if entry.meta.kind == EntryType::File
+        && entry.meta.sparse.is_some()
+        && entry.meta.logical_size > i64::MAX as u64
         && (opts.overwrite || fs::symlink_metadata(&output).is_err())
     {
         return Err(invalid(
@@ -571,7 +576,7 @@ pub(super) fn unpack_entry<R: Read>(
         ));
     }
     ensure_safe_parents(root, &relative)?;
-    match entry.kind {
+    match entry.meta.kind {
         EntryType::Directory => {
             if output.exists() && fs::symlink_metadata(&output)?.file_type().is_symlink() {
                 return Err(invalid("archive directory collides with symlink"));
@@ -580,8 +585,12 @@ pub(super) fn unpack_entry<R: Read>(
             fs::create_dir_all(&output)?;
             deferred_dirs.push(DeferredDirectory::new(
                 output,
-                entry.header.mode,
-                entry.header.has_mtime().then_some(entry.header.mtime),
+                entry.meta.header.mode,
+                entry
+                    .meta
+                    .header
+                    .has_mtime()
+                    .then_some(entry.meta.header.mtime),
             )?);
             summary.dirs = 1;
         }
@@ -600,7 +609,7 @@ pub(super) fn unpack_entry<R: Read>(
                 .write(true)
                 .create_new(true)
                 .open(&output)?;
-            if entry.sparse.is_some() {
+            if entry.meta.sparse.is_some() {
                 entry.copy_sparse_to(&mut file, &mut progress)?;
                 summary.sparse_files = 1;
             } else {
@@ -617,15 +626,16 @@ pub(super) fn unpack_entry<R: Read>(
             root_identity.check(root)?;
             apply_file_metadata(
                 &file,
-                entry.header.mode,
-                entry.header.mtime,
+                entry.meta.header.mode,
+                entry.meta.header.mtime,
                 opts.preserve_permissions,
-                opts.preserve_mtime && entry.header.has_mtime(),
+                opts.preserve_mtime && entry.meta.header.has_mtime(),
             )?;
             summary.files = 1;
         }
         EntryType::Symlink => {
             let target = entry
+                .meta
                 .header
                 .link_name()
                 .ok_or_else(|| invalid("symlink lacks target"))?;
@@ -686,8 +696,8 @@ pub(super) fn unpack_entry<R: Read>(
 fn validate_directory_suffixes<R: Read>(entry: &Entry<R>) -> Result<()> {
     check_directory_suffixes(
         &entry.path()?,
-        entry.kind,
-        entry.header.link_name().as_deref(),
+        entry.meta.kind,
+        entry.meta.header.link_name().as_deref(),
     )
 }
 
@@ -722,6 +732,7 @@ fn preflight_hardlink_source<R: Read>(
     strip_components: usize,
 ) -> Result<PathBuf> {
     let target = entry
+        .meta
         .header
         .link_name()
         .ok_or_else(|| invalid("hardlink lacks target"))?;
