@@ -235,11 +235,13 @@ fn is_windows_reserved_component(value: &str) -> bool {
     if value.contains(':') {
         return true;
     }
+    // Windows takes the name before the first `.` and ignores spaces at its
+    // end, so `NUL.txt`, `NUL .txt` and `NUL . ` all name the device.
     let stem = value
-        .trim_end_matches([' ', '.'])
         .split('.')
         .next()
         .unwrap_or("")
+        .trim_end_matches(' ')
         .to_ascii_uppercase();
     matches!(
         stem.as_str(),
@@ -428,6 +430,8 @@ mod tests {
             "PRN ",
             "NUL.",
             "NUL . ",
+            "NUL .txt",
+            "con  .tar.gz",
             r"dir\CON",
         ] {
             assert!(is_windows_reserved_path(Path::new(path)), "{path}");
