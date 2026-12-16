@@ -42,7 +42,7 @@ fn finish_header(block: &mut [u8; 512]) {
     block[148..156].copy_from_slice(sum.as_bytes());
 }
 
-#[cfg(all(unix, feature = "unpack"))]
+#[cfg(feature = "unpack")]
 fn link_header(name: &str, target: &str, kind: u8) -> [u8; 512] {
     let mut block = header(name, 0, kind);
     block[157..157 + target.len()].copy_from_slice(target.as_bytes());
@@ -744,13 +744,13 @@ fn unpack_rejects_what_the_path_checks_reject() {
             });
         assert!(pure.is_err(), "{name} passed the path checks");
 
+        // `InvalidData` tells a path rejected by the checks apart from, say,
+        // a hard-link source that is missing (`NotFound`).
         let temp = tempfile::tempdir().unwrap();
-        assert!(
-            Archive::new(Cursor::new(tar))
-                .unpack(temp.path(), &mut UnpackOptions::default())
-                .is_err(),
-            "{name} was extracted"
-        );
+        let err = Archive::new(Cursor::new(tar))
+            .unpack(temp.path(), &mut UnpackOptions::default())
+            .expect_err(name);
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{name}: {err}");
     }
 }
 
