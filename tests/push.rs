@@ -976,8 +976,25 @@ fn push_refuses_to_continue_after_a_callback_panic() {
         })
     }));
     assert!(panicked.is_err());
+    assert!(
+        !archive.is_done(),
+        "an end the callback did not take is not done"
+    );
     let error = archive.finish(|_| Ok(())).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(!archive.is_done());
+
+    // The same through `feed`, which delivers the end when the marker arrives.
+    let tar = self::archive(|tar| append_entry(tar, &header("a", 1, b'0'), b"a"));
+    let mut fed = PushArchive::new();
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        fed.feed(&tar, |event| {
+            assert!(!matches!(event, Event::End), "callback panics at the end");
+            Ok(())
+        })
+    }));
+    assert!(panicked.is_err());
+    assert!(!fed.is_done());
 }
 
 fn archive_without_end(build: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {

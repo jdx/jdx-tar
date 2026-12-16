@@ -181,10 +181,12 @@ impl PushArchive {
         Ok(())
     }
 
-    /// Whether the archive has ended, so later input is ignored.
+    /// Whether the archive has ended, so later input is ignored. Not while
+    /// the end was being delivered when the callback panicked: the archive
+    /// cannot be read further then.
     #[must_use]
     pub const fn is_done(&self) -> bool {
-        self.parser.is_end()
+        self.parser.is_end() && !self.delivering
     }
 
     /// Archive bytes consumed so far, not counting bytes after the

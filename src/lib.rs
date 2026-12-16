@@ -303,9 +303,11 @@ impl<R: Read> Shared<R> {
     }
 
     /// The parser's position: archive bytes consumed and the logical offset in
-    /// the current entry's data, which a sparse hole advances without input.
-    fn position(&self) -> (u64, u64) {
-        (self.parser.raw(), self.parser.data_offset())
+    /// the current entry's data, which a sparse hole advances without input,
+    /// or `None` once it has left that data, which an entry with no stored
+    /// bytes left does without input too.
+    fn position(&self) -> (u64, Option<u64>) {
+        (self.parser.raw(), self.parser.data_position())
     }
 
     /// Reads the current entry's next logical bytes into `buf`.

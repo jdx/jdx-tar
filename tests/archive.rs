@@ -766,11 +766,12 @@ fn unpack_rejects_what_the_path_checks_reject() {
     }
 }
 
-#[cfg(feature = "unpack")]
+#[cfg(all(windows, feature = "unpack"))]
 #[test]
 fn hardlink_through_a_drive_like_directory_is_refused() {
-    // On Windows, pushing `C:foo` onto the destination would replace it, so
-    // the checks on the target's parents would look somewhere else.
+    // Pushing `C:foo` onto the destination would replace it, so the checks on
+    // the target's parents would look somewhere else. The file itself is at
+    // `a/file`, so the error can only come from the link.
     let mut tar = Vec::new();
     append_entry(&mut tar, header("a/file", 1, b'0'), b"x");
     append_entry(&mut tar, link_header("link", "a/C:foo/file", b'1'), b"");
@@ -779,10 +780,24 @@ fn hardlink_through_a_drive_like_directory_is_refused() {
     let err = Archive::new(Cursor::new(tar))
         .unpack(temp.path(), &mut UnpackOptions::default())
         .unwrap_err();
-    if cfg!(windows) {
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
-    }
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
     assert!(!temp.path().join("link").exists());
+}
+
+/// Off Windows, `C:foo` is an ordinary directory name, and a hardlink
+/// through it works.
+#[cfg(all(unix, feature = "unpack"))]
+#[test]
+fn hardlink_through_a_drive_like_directory_works_off_windows() {
+    let mut tar = Vec::new();
+    append_entry(&mut tar, header("a/C:foo/file", 1, b'0'), b"x");
+    append_entry(&mut tar, link_header("link", "a/C:foo/file", b'1'), b"");
+    terminate(&mut tar);
+    let temp = tempfile::tempdir().unwrap();
+    Archive::new(Cursor::new(tar))
+        .unpack(temp.path(), &mut UnpackOptions::default())
+        .unwrap();
+    assert_eq!(std::fs::read(temp.path().join("link")).unwrap(), b"x");
 }
 
 /// Fails the first read that starts at byte `at`, consuming nothing.
@@ -862,6 +877,40 @@ fn failed_skip_leaves_the_retained_entry_readable() {
         entry.read_to_end(&mut body).unwrap();
         assert_eq!(body, expected);
     }
+}
+
+/// An entry with no stored bytes left (all hole, or empty) is left behind by
+/// a skip that consumes nothing; a read of the next header that fails then
+/// still invalidates it, as it does after any skip that leaves the entry.
+#[test]
+fn a_skip_that_leaves_an_entry_without_reading_invalidates_it() {
+    let hole = sparse_archive("hole", "1", "1,0", b"");
+    let mut archive = Archive::new(FailOnceAt::new(hole, 1536));
+    let mut entries = archive.entries().unwrap();
+    let mut entry = entries.next().unwrap().unwrap();
+    let err = entries.next().unwrap().err().unwrap();
+    assert_eq!(err.to_string(), "injected read failure");
+    let err = entry.read(&mut [0_u8; 4]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+}
+
+#[cfg(feature = "unpack")]
+#[test]
+fn an_empty_entry_left_by_a_failed_skip_is_not_unpacked() {
+    let mut empty = Vec::new();
+    append_entry(&mut empty, header("empty", 0, b'0'), b"");
+    terminate(&mut empty);
+    let mut archive = Archive::new(FailOnceAt::new(empty, 512));
+    let mut entries = archive.entries().unwrap();
+    let mut entry = entries.next().unwrap().unwrap();
+    let err = entries.next().unwrap().err().unwrap();
+    assert_eq!(err.to_string(), "injected read failure");
+    let temp = tempfile::tempdir().unwrap();
+    let mut options = UnpackOptions::default();
+    let mut unpacker = EntryUnpacker::new(temp.path(), &mut options).unwrap();
+    let err = unpacker.unpack(&mut entry).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    assert!(!temp.path().join("empty").exists());
 }
 
 /// An input that the test can append to after reading from it.

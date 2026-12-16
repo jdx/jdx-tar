@@ -266,10 +266,18 @@ impl Parser {
 
     /// The logical offset of the next data byte of the current entry, or zero
     /// between entries.
+    #[cfg(feature = "unpack")]
     pub(crate) fn data_offset(&self) -> u64 {
+        self.data_position().unwrap_or(0)
+    }
+
+    /// The logical offset of the next data byte of the current entry, or
+    /// `None` once the parser has left its data, which offset zero alone
+    /// cannot tell from an entry with nothing read.
+    pub(crate) fn data_position(&self) -> Option<u64> {
         match &self.phase {
-            Phase::Data(data) => data.logical_pos,
-            _ => 0,
+            Phase::Data(data) => Some(data.logical_pos),
+            _ => None,
         }
     }
 
@@ -553,6 +561,13 @@ impl Parser {
                     .any(|(key, _)| key.starts_with("GNU.sparse."))
                 {
                     return Err(invalid("GNU sparse PAX metadata is not valid globally"));
+                }
+                // An empty header changes nothing. Adding a layer for it would
+                // keep every earlier layer alive while a caller holds the
+                // previous entry's metadata, with no payload bytes to bound it.
+                // A record with an empty value is a deletion, so it applies.
+                if records.is_empty() {
+                    return Ok(());
                 }
                 for (key, value) in &records {
                     self.global_pax.insert(key.clone(), value.clone());
@@ -981,4 +996,72 @@ fn failed() -> io::Error {
         ErrorKind::InvalidInput,
         "tar archive cannot be read further after an earlier error",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A USTAR header block for `name`, `size` bytes of type `flag`.
+    fn block(name: &str, size: usize, flag: u8) -> Vec<u8> {
+        let mut block = vec![0_u8; 512];
+        block[..name.len()].copy_from_slice(name.as_bytes());
+        block[100..108].copy_from_slice(b"0000644\0");
+        block[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        block[156] = flag;
+        block[257..263].copy_from_slice(b"ustar\0");
+        block[263..265].copy_from_slice(b"00");
+        block[148..156].fill(b' ');
+        let sum: u32 = block.iter().map(|&b| u32::from(b)).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        block
+    }
+
+    fn member(tar: &mut Vec<u8>, name: &str, flag: u8, data: &[u8]) {
+        tar.extend(block(name, data.len(), flag));
+        tar.extend(data);
+        tar.resize(tar.len().next_multiple_of(512), 0);
+    }
+
+    /// The metadata of each entry in `tar`, fed as the parser asks.
+    fn entries(tar: &[u8]) -> Vec<EntryMetadata> {
+        let mut parser = Parser::new();
+        let mut input = tar;
+        let mut entries = vec![];
+        loop {
+            let want = parser.wanted().min(input.len());
+            let (used, item) = parser.advance(&input[..want]).unwrap();
+            input = &input[used..];
+            match item {
+                Some(Item::Entry(meta)) => entries.push(meta),
+                Some(Item::End) => return entries,
+                _ => {}
+            }
+        }
+    }
+
+    /// An empty global PAX header adds no layer that would keep the earlier
+    /// ones alive; a record with an empty value still applies.
+    #[test]
+    fn an_empty_global_pax_header_changes_nothing() {
+        let mut tar = Vec::new();
+        member(&mut tar, "g", b'g', b"13 comment=x\n");
+        member(&mut tar, "a", b'0', b"");
+        member(&mut tar, "g", b'g', b"");
+        member(&mut tar, "b", b'0', b"");
+        member(&mut tar, "g", b'g', b"12 comment=\n");
+        member(&mut tar, "c", b'0', b"");
+        tar.extend([0_u8; 1024]);
+        let entries = entries(&tar);
+        let layer = |meta: &EntryMetadata| meta.pax_global.clone().unwrap();
+        assert!(Rc::ptr_eq(&layer(&entries[0]), &layer(&entries[1])));
+        let comment = |meta: &EntryMetadata| {
+            meta.pax_extensions()
+                .find(|(key, _)| *key == "comment")
+                .map(|(_, value)| value.to_vec())
+        };
+        assert_eq!(comment(&entries[1]), Some(b"x".to_vec()));
+        assert!(!Rc::ptr_eq(&layer(&entries[1]), &layer(&entries[2])));
+        assert_ne!(comment(&entries[2]), Some(b"x".to_vec()));
+    }
 }

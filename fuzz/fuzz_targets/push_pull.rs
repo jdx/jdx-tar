@@ -5,16 +5,21 @@
 
 use jdx_tar::{Archive, EntryMetadata, Event, PushArchive};
 use libfuzzer_sys::fuzz_target;
+use std::fmt::Write as _;
 use std::io::Read;
 
-/// Logical bytes both readers may produce in total. The entry that would
-/// exceed it ends the comparison, since a sparse entry's logical size is
-/// unbounded and a small input can hold many such entries.
+/// Bytes both readers may produce in total: each entry's logical size and the
+/// metadata hashed to describe it. The entry that would exceed it ends the
+/// comparison, since a sparse entry's logical size is unbounded, and inherited
+/// global PAX records repeat in every entry's metadata, so a small input can
+/// make many large entries.
 const BUDGET: u64 = 4 << 20;
 
 #[derive(Debug, PartialEq)]
 enum Record {
-    Entry(String),
+    /// An entry's metadata, as the length and FNV-1a hash of its description,
+    /// so no description is kept.
+    Entry(u64, u64),
     /// A body's length and FNV-1a hash, so no body is kept.
     Data(u64, u64),
     Error(std::io::ErrorKind, String),
@@ -47,28 +52,45 @@ impl Body {
     }
 }
 
-/// Takes an entry's logical size from what is left of the budget, or
+/// Formatted text is hashed as it is written, so none is kept.
+impl std::fmt::Write for Body {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.add(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// Hashes an entry's metadata, takes the bytes hashed and the entry's
+/// logical size from what is left of the budget, and records the entry, or
 /// reports that it does not fit.
-fn spend(budget: &mut u64, metadata: &EntryMetadata) -> bool {
-    match budget.checked_sub(metadata.size()) {
+fn spend(budget: &mut u64, records: &mut Vec<Record>, metadata: &EntryMetadata) -> bool {
+    let mut digest = Body::new();
+    let _ = write!(
+        digest,
+        "{:?} {:?} {} {:?} {:?}",
+        metadata.path_bytes(),
+        metadata.entry_type(),
+        metadata.size(),
+        metadata.sparse_map(),
+        metadata.header(),
+    );
+    for (key, value) in metadata.pax_extensions() {
+        for part in [key.as_bytes(), value] {
+            digest.add(&(part.len() as u64).to_le_bytes());
+            digest.add(part);
+        }
+    }
+    records.push(Record::Entry(digest.len, digest.hash));
+    match budget
+        .checked_sub(digest.len)
+        .and_then(|left| left.checked_sub(metadata.size()))
+    {
         Some(left) => {
             *budget = left;
             true
         }
         None => false,
     }
-}
-
-fn describe(metadata: &EntryMetadata) -> String {
-    format!(
-        "{:?} {:?} {} {:?} {:?} {:?}",
-        metadata.path_bytes(),
-        metadata.entry_type(),
-        metadata.size(),
-        metadata.sparse_map(),
-        metadata.pax_extensions().collect::<Vec<_>>(),
-        metadata.header(),
-    )
 }
 
 fn pull(data: &[u8]) -> Vec<Record> {
@@ -84,8 +106,7 @@ fn pull(data: &[u8]) -> Vec<Record> {
                 return records;
             }
         };
-        records.push(Record::Entry(describe(entry.metadata())));
-        if !spend(&mut budget, entry.metadata()) {
+        if !spend(&mut budget, &mut records, entry.metadata()) {
             records.push(Record::TooLarge);
             return records;
         }
@@ -114,8 +135,7 @@ fn push(data: &[u8], chunk: usize) -> Vec<Record> {
     let mut on_event = |event: Event<'_>| {
         match event {
             Event::Entry(metadata) => {
-                records.push(Record::Entry(describe(metadata)));
-                if !spend(&mut budget, metadata) {
+                if !spend(&mut budget, &mut records, metadata) {
                     too_large = true;
                     return Err(std::io::Error::other("too large"));
                 }
