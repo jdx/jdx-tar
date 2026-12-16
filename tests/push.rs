@@ -930,3 +930,88 @@ fn push_matches_pull_on_damaged_archives() {
         }
     }
 }
+
+#[test]
+fn push_refuses_to_continue_after_a_callback_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    // A trailing hole of 64 KiB arrives as several data events.
+    let tar = archive(|tar| {
+        append_pax(
+            tar,
+            b'x',
+            &[
+                ("GNU.sparse.major", "0"),
+                ("GNU.sparse.minor", "1"),
+                ("GNU.sparse.size", "65537"),
+                ("GNU.sparse.map", "0,1"),
+            ],
+        );
+        append_entry(tar, &header("sparse", 1, b'0'), b"x");
+    });
+    let mut archive = PushArchive::new();
+    let mut data_events = 0;
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        archive.feed(&tar, |event| {
+            if let Event::Data(_) = event {
+                data_events += 1;
+                assert!(data_events < 3, "callback panics mid-hole");
+            }
+            Ok(())
+        })
+    }));
+    assert!(panicked.is_err());
+    let error = archive.feed(&[], |_| Ok(())).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(archive.finish(|_| Ok(())).is_err());
+
+    // A panic while `finish` delivers the end is caught the same way.
+    let tar = archive_without_end(|tar| append_entry(tar, &header("a", 1, b'0'), b"a"));
+    let mut archive = PushArchive::new();
+    archive.feed(&tar, |_| Ok(())).unwrap();
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        archive.finish(|event| {
+            assert!(!matches!(event, Event::End), "callback panics at the end");
+            Ok(())
+        })
+    }));
+    assert!(panicked.is_err());
+    let error = archive.finish(|_| Ok(())).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+}
+
+fn archive_without_end(build: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut tar = Vec::new();
+    build(&mut tar);
+    tar
+}
+
+#[test]
+fn global_pax_records_are_bounded_per_archive() {
+    // Each global header is under the 1 MiB record limit and names a new
+    // key, so the records it keeps add up.
+    let value = "v".repeat(400 * 1024);
+    let tar = archive(|tar| {
+        for index in 0..3 {
+            append_pax(tar, b'g', &[(&format!("comment{index}"), &value)]);
+            append_entry(tar, &header(&format!("file{index}"), 1, b'0'), b"x");
+        }
+    });
+    let outcome = assert_push_matches_pull("global pax budget", &tar, &[4096, usize::MAX]);
+    assert_eq!(outcome.records.len(), 2);
+    let (kind, message) = outcome.error.unwrap();
+    assert_eq!(kind, ErrorKind::InvalidData);
+    assert!(message.contains("global PAX"), "{message}");
+
+    // Under the budget, every member is read.
+    let small = "v".repeat(100 * 1024);
+    let tar = archive(|tar| {
+        for index in 0..3 {
+            append_pax(tar, b'g', &[(&format!("comment{index}"), &small)]);
+            append_entry(tar, &header(&format!("file{index}"), 1, b'0'), b"x");
+        }
+    });
+    let outcome = assert_push_matches_pull("global pax under budget", &tar, &[4096, usize::MAX]);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.records.len(), 3);
+}

@@ -252,29 +252,60 @@ impl<R: Read> Shared<R> {
     /// Reads until the parser produces the next member, skipping whatever is
     /// left of the current one. Never reads past what the parser asks for.
     fn next_metadata(&mut self) -> Result<Option<EntryMetadata>> {
+        let Self {
+            reader,
+            parser,
+            scratch,
+            ..
+        } = self;
         loop {
-            if self.parser.is_end() {
+            if parser.is_end() {
                 return Ok(None);
             }
-            let want = self.parser.wanted().min(self.scratch.len());
+            // Skipped data is discarded, so it is read in large pieces even
+            // when a sparse entry stores many small extents.
+            let want = parser.wanted_for_skip().min(scratch.len());
             let n = if want == 0 {
                 0
             } else {
-                let n = self.reader.read(&mut self.scratch[..want])?;
+                let n = reader.read(&mut scratch[..want])?;
                 if n == 0 {
-                    self.parser.eof()?;
+                    // An input that has not started yet may still grow, so
+                    // leave the parser where a later iterator can read it.
+                    if parser.raw() != 0 {
+                        parser.eof()?;
+                    }
                     return Ok(None);
                 }
                 n
             };
-            let (used, item) = self.parser.advance(&self.scratch[..n])?;
-            debug_assert_eq!(used, n, "the parser consumes what it asked for");
-            match item {
-                Some(Item::Entry(metadata)) => return Ok(Some(metadata)),
-                Some(Item::End) => return Ok(None),
-                Some(Item::Data(_) | Item::Hole(_) | Item::EntryEnd) | None => {}
+            let mut input = &scratch[..n];
+            loop {
+                let (used, item) = parser.advance(input)?;
+                input = &input[used..];
+                match item {
+                    Some(Item::Entry(metadata)) => {
+                        debug_assert!(input.is_empty(), "a header ends what the parser asked for");
+                        return Ok(Some(metadata));
+                    }
+                    Some(Item::End) => return Ok(None),
+                    Some(Item::Data(_) | Item::Hole(_) | Item::EntryEnd) | None => {}
+                }
+                if input.is_empty() {
+                    break;
+                }
+                debug_assert!(
+                    used != 0 || item.is_some(),
+                    "the parser consumes what it asked for"
+                );
             }
         }
+    }
+
+    /// The parser's position: archive bytes consumed and the logical offset in
+    /// the current entry's data, which a sparse hole advances without input.
+    fn position(&self) -> (u64, u64) {
+        (self.parser.raw(), self.parser.data_offset())
     }
 
     /// Reads the current entry's next logical bytes into `buf`.
@@ -373,8 +404,14 @@ impl<R: Read> Iterator for Entries<'_, R> {
         }
         let (result, generation) = {
             let mut state = self.state.borrow_mut();
-            state.generation = state.generation.wrapping_add(1);
-            (state.next_metadata(), state.generation)
+            let before = state.position();
+            let result = state.next_metadata();
+            // A read that failed before the skip moved leaves the current
+            // entry readable, as it was.
+            if result.is_ok() || state.position() != before {
+                state.generation = state.generation.wrapping_add(1);
+            }
+            (result, state.generation)
         };
         match result {
             Ok(Some(meta)) => Some(Ok(Entry {
@@ -563,21 +600,28 @@ impl<R: Read> Entry<R> {
         loop {
             let mut state = self.state.borrow_mut();
             self.check_current(&state)?;
-            let len = match state.parser.data_piece() {
-                None | Some(Piece::Finished) => return Ok(()),
-                Some(Piece::Hole(len)) => {
-                    state.parser.consume_hole(len);
-                    continue;
+            // Holes skipped before a stored extent stay undelivered until its
+            // read succeeds, so a failed read leaves the entry readable.
+            let mark = state.parser.hole_mark();
+            let len = loop {
+                match state.parser.data_piece() {
+                    None | Some(Piece::Finished) => return Ok(()),
+                    Some(Piece::Hole(len)) => state.parser.consume_hole(len),
+                    Some(Piece::Physical(len)) => break len,
                 }
-                Some(Piece::Physical(len)) => len,
             };
             let offset = state.parser.data_offset();
             let want = usize::try_from(len).map_or(buf.len(), |len| len.min(buf.len()));
             let Shared { reader, parser, .. } = &mut *state;
-            let n = reader.read(&mut buf[..want])?;
-            if n == 0 {
-                return Err(error(ErrorKind::UnexpectedEof, "truncated entry data"));
+            let n = match reader.read(&mut buf[..want]) {
+                Ok(0) => Err(error(ErrorKind::UnexpectedEof, "truncated entry data")),
+                result => result,
             }
+            .inspect_err(|_| {
+                if let Some(mark) = mark {
+                    parser.rewind_holes(mark);
+                }
+            })?;
             parser.consume_physical(n as u64);
             let bytes_read = parser.raw();
             drop(state);

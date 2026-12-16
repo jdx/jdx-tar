@@ -772,3 +772,156 @@ fn hardlink_through_a_drive_like_directory_is_refused() {
     }
     assert!(!temp.path().join("link").exists());
 }
+
+/// Fails the first read that starts at byte `at`, consuming nothing.
+struct FailOnceAt {
+    inner: Cursor<Vec<u8>>,
+    at: u64,
+    failed: bool,
+}
+
+impl FailOnceAt {
+    fn new(tar: Vec<u8>, at: u64) -> Self {
+        Self {
+            inner: Cursor::new(tar),
+            at,
+            failed: false,
+        }
+    }
+}
+
+impl Read for FailOnceAt {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.failed && self.inner.position() == self.at {
+            self.failed = true;
+            return Err(std::io::Error::other("injected read failure"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// A PAX sparse 0.1 entry of `size` bytes storing `stored` at the offsets in
+/// `map`, followed by the end-of-archive marker. Its data starts at 1536.
+fn sparse_archive(name: &str, size: &str, map: &str, stored: &[u8]) -> Vec<u8> {
+    let mut tar = Vec::new();
+    let (pax, pax_block) = pax_header(&[
+        ("GNU.sparse.major", "0"),
+        ("GNU.sparse.minor", "1"),
+        ("GNU.sparse.size", size),
+        ("GNU.sparse.map", map),
+    ]);
+    append_entry(&mut tar, pax_block, &pax);
+    append_entry(&mut tar, header(name, stored.len() as u64, b'0'), stored);
+    terminate(&mut tar);
+    tar
+}
+
+#[cfg(feature = "unpack")]
+#[test]
+fn failed_sparse_unpack_keeps_the_leading_hole() {
+    let tar = sparse_archive("sparse", "4", "3,1", b"x");
+    let mut archive = Archive::new(FailOnceAt::new(tar, 1536));
+    let mut entries = archive.entries().unwrap();
+    let mut entry = entries.next().unwrap().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut options = UnpackOptions::default();
+    let mut unpacker = EntryUnpacker::new(temp.path(), &mut options).unwrap();
+    let err = unpacker.unpack(&mut entry).unwrap_err();
+    assert_eq!(err.to_string(), "injected read failure");
+    let mut body = Vec::new();
+    entry.read_to_end(&mut body).unwrap();
+    assert_eq!(body, b"\0\0\0x");
+}
+
+#[test]
+fn failed_skip_leaves_the_retained_entry_readable() {
+    let mut dense = Vec::new();
+    append_entry(&mut dense, header("first", 5, b'0'), b"hello");
+    append_entry(&mut dense, header("second", 1, b'0'), b"z");
+    terminate(&mut dense);
+    let sparse = sparse_archive("sparse", "4", "3,1", b"x");
+    for (tar, at, expected) in [(dense, 512, &b"hello"[..]), (sparse, 1536, &b"\0\0\0x"[..])] {
+        let mut archive = Archive::new(FailOnceAt::new(tar, at));
+        let mut entries = archive.entries().unwrap();
+        let mut entry = entries.next().unwrap().unwrap();
+        let err = entries.next().unwrap().err().unwrap();
+        assert_eq!(err.to_string(), "injected read failure");
+        let mut body = Vec::new();
+        entry.read_to_end(&mut body).unwrap();
+        assert_eq!(body, expected);
+    }
+}
+
+/// An input that the test can append to after reading from it.
+#[derive(Clone, Default)]
+struct Growing(std::rc::Rc<std::cell::RefCell<(Vec<u8>, usize)>>);
+
+impl Read for Growing {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut state = self.0.borrow_mut();
+        let (bytes, position) = &mut *state;
+        let n = buf.len().min(bytes.len() - *position);
+        buf[..n].copy_from_slice(&bytes[*position..*position + n]);
+        *position += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn entries_reads_again_after_an_empty_input_grows() {
+    let input = Growing::default();
+    let mut archive = Archive::new(input.clone());
+    assert!(archive.entries().unwrap().next().is_none());
+    let mut tar = Vec::new();
+    append_entry(&mut tar, header("late", 4, b'0'), b"late");
+    terminate(&mut tar);
+    input.0.borrow_mut().0 = tar;
+    let mut entries = archive.entries().unwrap();
+    let mut entry = entries.next().unwrap().unwrap();
+    let mut body = Vec::new();
+    entry.read_to_end(&mut body).unwrap();
+    assert_eq!(body, b"late");
+    drop(entry);
+    assert!(entries.next().is_none());
+}
+
+/// Counts the reads made of the input.
+struct CountReads<R> {
+    inner: R,
+    reads: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl<R: Read> Read for CountReads<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.read(buf)
+    }
+}
+
+#[test]
+fn skipping_a_sparse_entry_reads_its_extents_together() {
+    // A thousand one-byte extents, which reading must take one at a time but
+    // skipping can discard in one read.
+    let map = (0..1000)
+        .map(|index| format!("{},1", index * 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut tar = sparse_archive("sparse", "2000", &map, &[b'x'; 1000]);
+    tar.truncate(tar.len() - 1024);
+    append_entry(&mut tar, header("after", 1, b'0'), b"z");
+    terminate(&mut tar);
+    let reads = std::rc::Rc::default();
+    let mut archive = Archive::new(CountReads {
+        inner: Cursor::new(tar),
+        reads: std::rc::Rc::clone(&reads),
+    });
+    let mut entries = archive.entries().unwrap();
+    let sparse = entries.next().unwrap().unwrap();
+    assert_eq!(sparse.sparse_map().unwrap().len(), 1000);
+    let before = reads.get();
+    let mut after = entries.next().unwrap().unwrap();
+    assert!(reads.get() - before < 10, "{} reads", reads.get() - before);
+    let mut body = Vec::new();
+    after.read_to_end(&mut body).unwrap();
+    assert_eq!(body, b"z");
+}

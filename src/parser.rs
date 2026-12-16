@@ -48,7 +48,9 @@ pub(crate) struct Parser {
     collect: Vec<u8>,
     zero_blocks: u8,
     global_pax: BTreeMap<String, Vec<u8>>,
-    pending_global_pax_bytes: u64,
+    /// Global PAX payload bytes read so far. Global records are retained for
+    /// the rest of the archive, so their total is bounded, not each one.
+    global_pax_bytes: u64,
     global_pax_snapshot: Option<Rc<PaxLayer>>,
     local_pax: Option<PaxRecords>,
     long_name: Option<Vec<u8>>,
@@ -108,6 +110,15 @@ struct SparseMap {
     map: Vec<SparseSegment>,
     /// Padding left after the map, once the map is complete.
     extra: Option<u64>,
+}
+
+/// A position in the current entry's data, from [`Parser::hole_mark`].
+#[cfg(feature = "unpack")]
+#[derive(Clone, Copy)]
+pub(crate) struct HoleMark {
+    index: usize,
+    logical_pos: u64,
+    physical_left: u64,
 }
 
 pub(crate) struct DataState {
@@ -186,7 +197,7 @@ impl Parser {
             collect: Vec::with_capacity(512),
             zero_blocks: 0,
             global_pax: BTreeMap::new(),
-            pending_global_pax_bytes: 0,
+            global_pax_bytes: 0,
             global_pax_snapshot: None,
             local_pax: None,
             long_name: None,
@@ -233,12 +244,50 @@ impl Parser {
         }
     }
 
-    /// The logical offset of the next data byte of the current entry.
-    #[cfg(feature = "unpack")]
+    /// The most bytes the parser can take next when the caller discards the
+    /// current entry's data: all of its remaining stored bytes, rather than
+    /// one sparse extent at a time. [`Self::advance`] consumes them one
+    /// extent per call.
+    pub(crate) fn wanted_for_skip(&self) -> usize {
+        match &self.phase {
+            Phase::Data(data) if data.physical_left != 0 => clamp(data.physical_left),
+            _ => self.wanted(),
+        }
+    }
+
+    /// The logical offset of the next data byte of the current entry, or zero
+    /// between entries.
     pub(crate) fn data_offset(&self) -> u64 {
         match &self.phase {
             Phase::Data(data) => data.logical_pos,
             _ => 0,
+        }
+    }
+
+    /// Where the current entry's data stands, so holes delivered after it can
+    /// be taken back with [`Self::rewind_holes`].
+    #[cfg(feature = "unpack")]
+    pub(crate) fn hole_mark(&self) -> Option<HoleMark> {
+        match &self.phase {
+            Phase::Data(data) => Some(HoleMark {
+                index: data.index,
+                logical_pos: data.logical_pos,
+                physical_left: data.physical_left,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Takes back the holes recorded as delivered since `mark`, when no stored
+    /// byte was consumed in between.
+    #[cfg(feature = "unpack")]
+    pub(crate) fn rewind_holes(&mut self, mark: HoleMark) {
+        if let Phase::Data(data) = &mut self.phase
+            && data.physical_left == mark.physical_left
+            && data.logical_pos >= mark.logical_pos
+        {
+            data.index = mark.index;
+            data.logical_pos = mark.logical_pos;
         }
     }
 
@@ -459,13 +508,15 @@ impl Parser {
             }
             if flag == b'g' {
                 let total = self
-                    .pending_global_pax_bytes
+                    .global_pax_bytes
                     .checked_add(size)
                     .ok_or_else(|| invalid("global PAX metadata size overflow"))?;
                 if total > MAX_METADATA_SIZE {
-                    return Err(invalid("pending global PAX metadata exceeds 1 MiB limit"));
+                    return Err(invalid(
+                        "global PAX metadata exceeds 1 MiB limit per archive",
+                    ));
                 }
-                self.pending_global_pax_bytes = total;
+                self.global_pax_bytes = total;
             }
             let size_usize =
                 usize::try_from(size).map_err(|_| invalid("metadata size cannot fit in memory"))?;
@@ -893,7 +944,6 @@ impl Parser {
         {
             return Err(invalid("tar link entry has an empty or NUL-bearing target"));
         }
-        self.pending_global_pax_bytes = 0;
         let sparse: Option<Rc<[SparseSegment]>> = map.map(Into::into);
         let mut data = DataState {
             map: sparse.clone(),

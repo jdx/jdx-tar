@@ -1,5 +1,6 @@
 use super::parser::{Item, Parser};
 use super::{EntryMetadata, Result};
+use std::io::{self, ErrorKind};
 
 /// Zeroes handed out for sparse holes, so a hole costs no allocation.
 static ZEROES: [u8; 16 * 1024] = [0; 16 * 1024];
@@ -30,10 +31,15 @@ pub enum Event<'a> {
 /// WebAssembly module receiving a streamed download.
 ///
 /// It runs the same parser as [`Archive`](crate::Archive), so it accepts and
-/// rejects the same archives and resolves entries the same way. Memory stays
-/// bounded however large the entries are: data is passed through as it
-/// arrives, and only headers and metadata records (at most 1 MiB each) are
-/// buffered.
+/// rejects the same archives and resolves entries the same way. Entry data is
+/// passed through as it arrives and never buffered, however large the entries
+/// are. What the reader keeps comes from the archive's metadata: the header
+/// or extension record being collected (each at most 1 MiB), the current
+/// entry's resolved metadata and sparse map, and the global PAX records,
+/// which apply to every later entry and so are kept to the end of the
+/// archive. Global PAX records may total at most 1 MiB per archive; an
+/// archive with more is rejected with
+/// [`ErrorKind::InvalidData`](std::io::ErrorKind::InvalidData).
 ///
 /// Compression must already have been removed.
 ///
@@ -76,6 +82,9 @@ pub enum Event<'a> {
 /// ```
 pub struct PushArchive {
     parser: Parser,
+    /// Set while `on_event` runs. Still set on a later call, it means the
+    /// callback panicked, so the parser is past data it never delivered.
+    delivering: bool,
 }
 
 impl Default for PushArchive {
@@ -90,6 +99,7 @@ impl PushArchive {
     pub fn new() -> Self {
         Self {
             parser: Parser::new(),
+            delivering: false,
         }
     }
 
@@ -101,23 +111,19 @@ impl PushArchive {
     /// # Errors
     ///
     /// Returns an error for a malformed archive, or the first error
-    /// `on_event` returns. After an error the reader is unusable: later calls
-    /// fail.
+    /// `on_event` returns. After an error, or a panic in `on_event`, the
+    /// reader is unusable: later calls fail.
     pub fn feed<F>(&mut self, chunk: &[u8], mut on_event: F) -> Result<()>
     where
         F: FnMut(Event<'_>) -> Result<()>,
     {
+        self.check_not_interrupted()?;
         let mut input = chunk;
         loop {
             let (used, item) = self.parser.advance(input)?;
             input = &input[used..];
             match item {
-                Some(item) => {
-                    if let Err(err) = emit(item, &mut on_event) {
-                        self.parser.fail();
-                        return Err(err);
-                    }
-                }
+                Some(item) => self.deliver(item, &mut on_event)?,
                 None if input.is_empty() || self.parser.is_end() => return Ok(()),
                 None => {}
             }
@@ -135,18 +141,42 @@ impl PushArchive {
     /// data; [`ErrorKind::InvalidData`](std::io::ErrorKind::InvalidData) when
     /// it stopped after an extension header that no entry followed; the
     /// first error `on_event` returns; or an error when an earlier call
-    /// failed.
+    /// failed or `on_event` panicked.
     pub fn finish<F>(&mut self, mut on_event: F) -> Result<()>
     where
         F: FnMut(Event<'_>) -> Result<()>,
     {
         // Report what needs no more input, such as a trailing sparse hole.
         self.feed(&[], &mut on_event)?;
-        if let Some(item) = self.parser.eof()?
-            && let Err(err) = emit(item, &mut on_event)
-        {
+        if let Some(item) = self.parser.eof()? {
+            self.deliver(item, &mut on_event)?;
+        }
+        Ok(())
+    }
+
+    /// Passes `item` to `on_event`, and stops the parser if it fails.
+    fn deliver<F>(&mut self, item: Item<'_>, on_event: &mut F) -> Result<()>
+    where
+        F: FnMut(Event<'_>) -> Result<()>,
+    {
+        self.delivering = true;
+        let result = emit(item, on_event);
+        self.delivering = false;
+        if result.is_err() {
             self.parser.fail();
-            return Err(err);
+        }
+        result
+    }
+
+    /// Fails if `on_event` panicked during an earlier call, since the parser
+    /// has moved past data the callback never received.
+    fn check_not_interrupted(&mut self) -> Result<()> {
+        if self.delivering {
+            self.parser.fail();
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "tar archive cannot be read further after the event callback panicked",
+            ));
         }
         Ok(())
     }
