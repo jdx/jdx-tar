@@ -16,3 +16,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
+
+  # Reading archives works on targets without a filesystem of their own, such
+  # as wasm32 in a Cloudflare Worker.
+  wasm32:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings

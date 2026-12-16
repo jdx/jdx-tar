@@ -980,6 +980,15 @@ fn create_symlink(target: &Path, output: &Path) -> Result<()> {
 fn create_symlink(target: &Path, output: &Path) -> Result<()> {
     std::os::windows::fs::symlink_file(target, output)
 }
+/// Targets with no symlinks of their own, such as `wasm32-unknown-unknown`,
+/// can still read archives; unpacking a link there fails.
+#[cfg(not(any(unix, windows)))]
+fn create_symlink(_target: &Path, _output: &Path) -> Result<()> {
+    Err(std::io::Error::new(
+        ErrorKind::Unsupported,
+        "symlinks are not supported on this target",
+    ))
+}
 
 #[cfg(windows)]
 fn is_reserved_path(path: &Path) -> bool {
