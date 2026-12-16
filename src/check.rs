@@ -9,18 +9,26 @@
 //! part of a name. A caller on Unix or WebAssembly therefore agrees with
 //! extraction on Unix, but can disagree with extraction on Windows about an
 //! entry whose name holds a `\`, for example on what `strip_components`
-//! removes. `is_windows_reserved_path` is the exception: it splits on both.
+//! removes. Two exceptions: `is_windows_reserved_path` splits on both `/`
+//! and `\` everywhere, and `check_directory_suffixes` looks only at `/`
+//! everywhere, so on Windows a name ending in `\.` passes it.
 
 use super::format::path_requires_directory;
 use super::{EntryType, Result, invalid};
 use std::borrow::Cow;
-use std::path::{Component, Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf};
 
 /// Rejects an entry that is not a directory but whose path only a directory
 /// may have, and a hard link whose target only a directory may have.
 ///
 /// A path needs a directory when it ends in `/`, or when its last component
 /// is `.` or `..`. Symbolic-link targets are not checked.
+///
+/// Unlike the other checks, this one splits paths on `/` alone, on every
+/// platform, for entry paths and hard-link targets alike: on Windows,
+/// `dir\.` and `dir\` pass it. [`checked_relative_path`] still drops or
+/// rejects such a trailing `.` or `..` there.
 ///
 /// Extraction applies this first, before [`checked_relative_path`].
 ///
@@ -76,7 +84,12 @@ pub fn check_directory_suffixes(
 /// # Errors
 ///
 /// Returns [`ErrorKind::InvalidData`](std::io::ErrorKind::InvalidData) for an
-/// absolute path, or a path with a `..`, root, or drive-prefix component.
+/// absolute path, a path with a `..`, root, or drive-prefix component, or one
+/// whose first component after stripping would name a drive (on Windows,
+/// `prefix/C:foo` stripped of one component). A drive-like component further
+/// in, as in `prefix/C:foo` unstripped, stays an ordinary component of the
+/// returned path; extraction on Windows skips such an entry as
+/// `SkipReason::ReservedName` because of its colon.
 ///
 /// # Examples
 ///
@@ -93,6 +106,17 @@ pub fn check_directory_suffixes(
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn checked_relative_path(path: &Path, strip_components: usize) -> Result<Option<PathBuf>> {
+    stripped_relative_path(path, strip_components)?
+        .map(reject_drive_prefix)
+        .transpose()
+}
+
+/// [`checked_relative_path`] without its last step, so that extraction can
+/// skip a reserved name before rejecting a drive prefix.
+pub(crate) fn stripped_relative_path(
+    path: &Path,
+    strip_components: usize,
+) -> Result<Option<PathBuf>> {
     if path.is_absolute() {
         return Err(invalid("absolute archive path rejected"));
     }
@@ -109,17 +133,29 @@ pub fn checked_relative_path(path: &Path, strip_components: usize) -> Result<Opt
     if strip_components >= clean.len() {
         return Ok(None);
     }
-    let relative: PathBuf = clean.into_iter().skip(strip_components).collect();
-    // A component that was ordinary inside the full path can parse
-    // differently once it starts the path: on Windows, `prefix/C:foo`
-    // stripped of one component is `C:foo`, which names a drive.
+    // Join by hand: collecting into a `PathBuf` pushes each component as a
+    // path, and on Windows pushing `C:foo` replaces everything before it.
+    let mut relative = OsString::new();
+    for (index, component) in clean.into_iter().skip(strip_components).enumerate() {
+        if index != 0 {
+            relative.push(MAIN_SEPARATOR_STR);
+        }
+        relative.push(component);
+    }
+    Ok(Some(PathBuf::from(relative)))
+}
+
+/// Rejects a stripped path whose first component would name a drive: on
+/// Windows `C:foo` is ordinary inside `prefix/C:foo`, but drive-relative
+/// once stripping brings it to the front.
+pub(crate) fn reject_drive_prefix(relative: PathBuf) -> Result<PathBuf> {
     if relative
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
     {
         return Err(invalid("archive path traversal rejected"));
     }
-    Ok(Some(relative))
+    Ok(relative)
 }
 
 /// Returns the path, relative to the destination, of the file a hard link
@@ -321,6 +357,19 @@ mod tests {
             assert!(stripped.is_err());
             assert!(hardlink.is_err());
             assert!(checked_relative_path(Path::new("a/C:/b"), 1).is_err());
+            // Further in, it stays one ordinary component and does not
+            // replace the components before it; extraction skips it as a
+            // reserved name, as it did before these checks were public.
+            let inner = checked_relative_path(Path::new("prefix/C:foo"), 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(inner, PathBuf::from(r"prefix\C:foo"));
+            assert_eq!(inner.components().count(), 2);
+            assert!(is_windows_reserved_path(&inner));
+            assert_eq!(
+                checked_hardlink_target(Path::new("x/C:foo"), 0).unwrap(),
+                PathBuf::from(r"x\C:foo")
+            );
         } else {
             assert_eq!(stripped.unwrap(), Some(PathBuf::from("C:foo")));
             assert_eq!(hardlink.unwrap(), PathBuf::from("C:foo"));
