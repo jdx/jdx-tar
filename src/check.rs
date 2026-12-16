@@ -79,7 +79,8 @@ pub fn check_directory_suffixes(
 /// WebAssembly therefore agrees with extraction on Unix, but can disagree
 /// with extraction on Windows about an entry whose name holds a `\`, for
 /// example on what `strip_components` removes. The same holds for
-/// [`check_directory_suffixes`] and [`checked_hardlink_target`].
+/// [`checked_hardlink_target`]. [`check_directory_suffixes`] is the exception:
+/// it splits entry paths and hard-link targets on `/` alone, everywhere.
 ///
 /// # Errors
 ///
@@ -90,6 +91,13 @@ pub fn check_directory_suffixes(
 /// in, as in `prefix/C:foo` unstripped, stays an ordinary component of the
 /// returned path; extraction on Windows skips such an entry as
 /// `SkipReason::ReservedName` because of its colon.
+///
+/// This error does not always match what extraction does with the entry. On
+/// Windows, extraction checks [`is_windows_reserved_path`] on the stripped
+/// path before it rejects a drive prefix, so it skips `prefix/C:foo`
+/// stripped of one component as `SkipReason::ReservedName` and goes on with
+/// the next entry, where this function returns an error. Elsewhere `C:foo`
+/// is an ordinary name and both accept it.
 ///
 /// # Examples
 ///

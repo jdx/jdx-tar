@@ -753,3 +753,22 @@ fn unpack_rejects_what_the_path_checks_reject() {
         );
     }
 }
+
+#[cfg(feature = "unpack")]
+#[test]
+fn hardlink_through_a_drive_like_directory_is_refused() {
+    // On Windows, pushing `C:foo` onto the destination would replace it, so
+    // the checks on the target's parents would look somewhere else.
+    let mut tar = Vec::new();
+    append_entry(&mut tar, header("a/file", 1, b'0'), b"x");
+    append_entry(&mut tar, link_header("link", "a/C:foo/file", b'1'), b"");
+    terminate(&mut tar);
+    let temp = tempfile::tempdir().unwrap();
+    let err = Archive::new(Cursor::new(tar))
+        .unpack(temp.path(), &mut UnpackOptions::default())
+        .unwrap_err();
+    if cfg!(windows) {
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    }
+    assert!(!temp.path().join("link").exists());
+}
