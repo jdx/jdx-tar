@@ -2,16 +2,28 @@
 //!
 //! This crate reads already-decompressed tar streams and supports all GNU
 //! sparse formats commonly found in release archives.
+//!
+//! # Features
+//!
+//! - `unpack` (default): extraction to the filesystem with
+//!   `Archive::unpack` and `EntryUnpacker`. Without it the crate only
+//!   reads and writes archives, has no dependencies, and builds for targets
+//!   with no filesystem, such as `wasm32-unknown-unknown`.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod builder;
 mod format;
+#[cfg(feature = "unpack")]
 mod unpack;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "unpack")]
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read};
+#[cfg(feature = "unpack")]
+use std::io::{Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::rc::Rc;
@@ -22,10 +34,13 @@ use format::{
     parse_sparse_csv, parse_sparse_pairs, pax_text_checked, pax_u64_checked, pax_value,
     push_sparse_pair, trim_metadata, validate_sparse, verify_checksum,
 };
+#[cfg(feature = "unpack")]
+#[cfg_attr(docsrs, doc(cfg(feature = "unpack")))]
 pub use unpack::{
     EntryCallback, EntryInfo, EntryUnpacker, Progress, ProgressCallback, SkipReason, SkippedEntry,
     UnpackOptions, UnpackSummary,
 };
+#[cfg(feature = "unpack")]
 use unpack::{ProgressReporter, unpack_archive};
 
 const BLOCK: u64 = 512;
@@ -334,6 +349,8 @@ impl<R: Read> Archive<R> {
     ///
     /// Returns an error for malformed archives, unsafe paths, truncated input,
     /// callback-independent I/O failures, or filesystem extraction failures.
+    #[cfg(feature = "unpack")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "unpack")))]
     pub fn unpack<P: AsRef<Path>>(
         mut self,
         dest: P,
@@ -622,6 +639,7 @@ impl<R: Read> Entries<'_, R> {
                 logical_pos: 0,
                 sparse_index: 0,
                 generation,
+                #[cfg(feature = "unpack")]
                 extraction_started: false,
             }));
         }
@@ -832,6 +850,7 @@ pub struct Entry<R: Read> {
     logical_pos: u64,
     sparse_index: usize,
     generation: u64,
+    #[cfg(feature = "unpack")]
     extraction_started: bool,
 }
 
@@ -901,6 +920,7 @@ impl<R: Read> Entry<R> {
             .read_entry_data(self.generation, buf)
     }
 
+    #[cfg(feature = "unpack")]
     fn copy_sparse_to(
         &mut self,
         file: &mut File,

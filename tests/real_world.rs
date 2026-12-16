@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "unpack"))]
 
 use flate2::read::GzDecoder;
 use jdx_tar::{Archive, UnpackOptions};
