@@ -311,7 +311,8 @@ impl<R: Read> Shared<R> {
     /// Reads the current entry's next logical bytes into `buf`.
     fn read_data(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.parser.data_piece() {
-            None | Some(Piece::Finished) => Ok(0),
+            None => self.parser.check_not_failed().map(|()| 0),
+            Some(Piece::Finished) => Ok(0),
             Some(Piece::Hole(len)) => {
                 let n = usize::try_from(len).map_or(buf.len(), |len| len.min(buf.len()));
                 buf[..n].fill(0);
@@ -605,7 +606,8 @@ impl<R: Read> Entry<R> {
             let mark = state.parser.hole_mark();
             let len = loop {
                 match state.parser.data_piece() {
-                    None | Some(Piece::Finished) => return Ok(()),
+                    None => return state.parser.check_not_failed(),
+                    Some(Piece::Finished) => return Ok(()),
                     Some(Piece::Hole(len)) => state.parser.consume_hole(len),
                     Some(Piece::Physical(len)) => break len,
                 }

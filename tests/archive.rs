@@ -711,6 +711,18 @@ fn rejects_oversized_truncated_and_invalid_sparse_inputs() {
     assert!(entry.read_to_end(&mut body).is_err());
 }
 
+/// Input that ends right after a file's header fails the skip past it, and
+/// the entry still held then reports that failure instead of a clean end.
+#[test]
+fn an_entry_whose_skip_hit_the_end_of_input_does_not_read_as_complete() {
+    let mut archive = Archive::new(Cursor::new(header("file", 5, b'0').to_vec()));
+    let mut entries = archive.entries().unwrap();
+    let mut entry = entries.next().unwrap().unwrap();
+    assert!(entries.next().unwrap().is_err());
+    let mut buf = [0_u8; 8];
+    assert!(entry.read(&mut buf).is_err());
+}
+
 #[cfg(all(unix, feature = "unpack"))]
 #[test]
 fn unpack_rejects_what_the_path_checks_reject() {

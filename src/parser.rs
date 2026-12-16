@@ -214,6 +214,15 @@ impl Parser {
         matches!(self.phase, Phase::End)
     }
 
+    /// The error a read from a parser that has failed reports, so a retained
+    /// entry whose input ended or broke does not look complete.
+    pub(crate) fn check_not_failed(&self) -> io::Result<()> {
+        if matches!(self.phase, Phase::Failed) {
+            return Err(failed());
+        }
+        Ok(())
+    }
+
     /// Stops the parser after an error outside it, such as a failed callback.
     pub(crate) fn fail(&mut self) {
         self.phase = Phase::Failed;
