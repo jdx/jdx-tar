@@ -114,6 +114,15 @@ maps, and inconsistent or orphaned sparse metadata such as `GNU.sparse.name`
 path-aliasing. Link targets may point outside the destination; archive
 entries are never written outside it.
 
+The path rules are also available as pure functions that need no filesystem
+and no `unpack` feature, so code that only lists an archive can tell what
+extraction would do with each entry: `check_directory_suffixes`,
+`checked_relative_path` (absolute paths, `..`, and `strip_components`),
+`checked_hardlink_target`, and `is_windows_reserved_path`. The unpacker calls
+the same functions. Checks that depend on the destination tree, such as
+writes through symlinks and hard-link sources that must already exist, stay
+in the unpacker.
+
 As with any path-based extraction API, callers should ensure no untrusted
 local process can modify the destination tree during extraction.
 

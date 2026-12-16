@@ -12,6 +12,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod builder;
+mod check;
 mod format;
 #[cfg(feature = "unpack")]
 mod unpack;
@@ -29,6 +30,10 @@ use std::path::Path;
 use std::rc::Rc;
 
 pub use builder::Builder;
+pub use check::{
+    check_directory_suffixes, checked_hardlink_target, checked_relative_path,
+    is_windows_reserved_path,
+};
 use format::{
     apply_pax_header, bytes_to_path, parse_decimal, parse_header, parse_number, parse_pax,
     parse_sparse_csv, parse_sparse_pairs, pax_text_checked, pax_u64_checked, pax_value,

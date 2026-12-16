@@ -710,3 +710,46 @@ fn rejects_oversized_truncated_and_invalid_sparse_inputs() {
     let mut body = Vec::new();
     assert!(entry.read_to_end(&mut body).is_err());
 }
+
+#[cfg(all(unix, feature = "unpack"))]
+#[test]
+fn unpack_rejects_what_the_path_checks_reject() {
+    use jdx_tar::{check_directory_suffixes, checked_hardlink_target, checked_relative_path};
+
+    let cases: [(&str, [u8; 512]); 4] = [
+        ("absolute", header("/outside", 0, b'0')),
+        ("traversal", header("dir/../../outside", 0, b'0')),
+        ("file with directory suffix", header("dir/file/", 0, b'0')),
+        (
+            "hardlink target traversal",
+            link_header("link", "../outside", b'1'),
+        ),
+    ];
+    for (name, block) in cases {
+        let mut tar = Vec::new();
+        append_entry(&mut tar, block, b"");
+        terminate(&mut tar);
+
+        let mut archive = Archive::new(Cursor::new(tar.clone()));
+        let entry = archive.entries().unwrap().next().unwrap().unwrap();
+        let path = entry.path().unwrap();
+        let link = entry.header().link_name();
+        let pure = check_directory_suffixes(&path, entry.entry_type(), link.as_deref())
+            .and_then(|()| checked_relative_path(&path, 0))
+            .and_then(|_| match &link {
+                Some(target) if entry.entry_type() == EntryType::Hardlink => {
+                    checked_hardlink_target(target, 0).map(drop)
+                }
+                _ => Ok(()),
+            });
+        assert!(pure.is_err(), "{name} passed the path checks");
+
+        let temp = tempfile::tempdir().unwrap();
+        assert!(
+            Archive::new(Cursor::new(tar))
+                .unpack(temp.path(), &mut UnpackOptions::default())
+                .is_err(),
+            "{name} was extracted"
+        );
+    }
+}

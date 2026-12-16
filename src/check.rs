@@ -1,0 +1,356 @@
+//! The path rules extraction applies to an entry, as pure functions.
+//!
+//! They need no filesystem and no `unpack` feature, so a caller that only
+//! lists an archive can tell which entries extraction would write, where, and
+//! which it would reject. The unpacker calls these same functions.
+
+use super::format::path_requires_directory;
+use super::{EntryType, Result, invalid};
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
+
+/// Rejects an entry that is not a directory but whose path only a directory
+/// may have, and a hard link whose target only a directory may have.
+///
+/// A path needs a directory when it ends in `/`, or when its last component
+/// is `.` or `..`. Symbolic-link targets are not checked.
+///
+/// Extraction applies this first, before [`checked_relative_path`].
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::InvalidData`](std::io::ErrorKind::InvalidData) when
+/// either rule is broken.
+///
+/// # Examples
+///
+/// ```
+/// use jdx_tar::{EntryType, check_directory_suffixes};
+/// use std::path::Path;
+///
+/// assert!(check_directory_suffixes(Path::new("bin/"), EntryType::Directory, None).is_ok());
+/// assert!(check_directory_suffixes(Path::new("bin/"), EntryType::File, None).is_err());
+/// assert!(
+///     check_directory_suffixes(Path::new("a"), EntryType::Hardlink, Some(Path::new("b/.."))).is_err()
+/// );
+/// ```
+pub fn check_directory_suffixes(
+    path: &Path,
+    entry_type: EntryType,
+    link_name: Option<&Path>,
+) -> Result<()> {
+    if entry_type != EntryType::Directory && path_requires_directory(&path_bytes(path)) {
+        return Err(invalid(
+            "only a directory may have a directory-required path suffix",
+        ));
+    }
+    if entry_type == EntryType::Hardlink
+        && link_name.is_some_and(|target| path_requires_directory(&path_bytes(target)))
+    {
+        return Err(invalid("hardlink target requires a directory"));
+    }
+    Ok(())
+}
+
+/// Returns the path, relative to the destination, that extraction writes an
+/// entry to, after removing `strip_components` leading components.
+///
+/// `.` components are dropped. Returns `Ok(None)` when stripping removes the
+/// whole path; extraction then skips the entry as
+/// `SkipReason::Stripped`.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::InvalidData`](std::io::ErrorKind::InvalidData) for an
+/// absolute path, or a path with a `..`, root, or drive-prefix component.
+///
+/// # Examples
+///
+/// ```
+/// use jdx_tar::checked_relative_path;
+/// use std::path::{Path, PathBuf};
+///
+/// assert_eq!(
+///     checked_relative_path(Path::new("./tool-1.0/bin/tool"), 1)?,
+///     Some(PathBuf::from("bin/tool"))
+/// );
+/// assert_eq!(checked_relative_path(Path::new("tool-1.0/"), 1)?, None);
+/// assert!(checked_relative_path(Path::new("../etc/passwd"), 0).is_err());
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn checked_relative_path(path: &Path, strip_components: usize) -> Result<Option<PathBuf>> {
+    if path.is_absolute() {
+        return Err(invalid("absolute archive path rejected"));
+    }
+    let mut clean = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => clean.push(value),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid("archive path traversal rejected"));
+            }
+        }
+    }
+    if strip_components >= clean.len() {
+        return Ok(None);
+    }
+    Ok(Some(clean.into_iter().skip(strip_components).collect()))
+}
+
+/// Returns the path, relative to the destination, of the file a hard link
+/// entry links to, after removing `strip_components` leading components.
+///
+/// The target follows the same rules as an entry path
+/// ([`checked_relative_path`]), and may not be stripped away entirely.
+/// Extraction also requires the target to be an existing regular file
+/// beneath the destination, reached without symlinks; that part needs the
+/// filesystem and is not checked here.
+///
+/// Symbolic-link targets are not restricted: a symlink may point anywhere,
+/// and extraction never writes through one.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::InvalidData`](std::io::ErrorKind::InvalidData) for an
+/// absolute or traversing target, or one that stripping removes.
+///
+/// # Examples
+///
+/// ```
+/// use jdx_tar::checked_hardlink_target;
+/// use std::path::{Path, PathBuf};
+///
+/// assert_eq!(
+///     checked_hardlink_target(Path::new("tool-1.0/bin/tool"), 1)?,
+///     PathBuf::from("bin/tool")
+/// );
+/// assert!(checked_hardlink_target(Path::new("../outside"), 0).is_err());
+/// assert!(checked_hardlink_target(Path::new("tool-1.0"), 1).is_err());
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn checked_hardlink_target(target: &Path, strip_components: usize) -> Result<PathBuf> {
+    checked_relative_path(target, strip_components)?
+        .ok_or_else(|| invalid("hardlink target was stripped away"))
+}
+
+/// Whether Windows reserves a component of `path`, so that extraction on
+/// Windows skips the entry as `SkipReason::ReservedName`.
+///
+/// A component is reserved when it contains `:` (an NTFS alternate data
+/// stream), or when its name before the first `.`, ignoring trailing spaces
+/// and dots, is a device name such as `CON`, `NUL`, `COM1`, or `LPT1`, in any
+/// case. Both `/` and `\` separate components, as on Windows. Extraction on
+/// other platforms reserves nothing and does not call this.
+///
+/// # Examples
+///
+/// ```
+/// use jdx_tar::is_windows_reserved_path;
+/// use std::path::Path;
+///
+/// assert!(is_windows_reserved_path(Path::new("docs/con.txt")));
+/// assert!(is_windows_reserved_path(Path::new("file:stream")));
+/// assert!(!is_windows_reserved_path(Path::new("console.txt")));
+/// ```
+#[must_use]
+pub fn is_windows_reserved_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .any(is_windows_reserved_component)
+}
+
+fn is_windows_reserved_component(value: &str) -> bool {
+    // `name:stream` writes an NTFS alternate data stream, and
+    // `dir::$INDEX_ALLOCATION` names the directory itself, so a colon
+    // never belongs in a member name.
+    if value.contains(':') {
+        return true;
+    }
+    let stem = value
+        .trim_end_matches([' ', '.'])
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Cow<'_, [u8]> {
+    use std::os::unix::ffi::OsStrExt;
+    Cow::Borrowed(path.as_os_str().as_bytes())
+}
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Cow<'_, [u8]> {
+    match path.to_string_lossy() {
+        Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+        Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn suffixes(path: &str, kind: EntryType, link: Option<&str>) -> bool {
+        check_directory_suffixes(Path::new(path), kind, link.map(Path::new)).is_ok()
+    }
+
+    #[test]
+    fn only_directories_have_directory_suffixes() {
+        for path in ["dir/", "dir/.", "dir/..", ".", "..", "dir//"] {
+            assert!(suffixes(path, EntryType::Directory, None), "{path}");
+            for kind in [
+                EntryType::File,
+                EntryType::Symlink,
+                EntryType::Hardlink,
+                EntryType::Fifo,
+                EntryType::Other(b'Z'),
+            ] {
+                assert!(!suffixes(path, kind, Some("target")), "{path} {kind:?}");
+            }
+        }
+        for path in ["file", "dir/file", "dir/.hidden", "dir/..x", "dir/x."] {
+            assert!(suffixes(path, EntryType::File, None), "{path}");
+        }
+    }
+
+    #[test]
+    fn hardlink_targets_may_not_require_a_directory() {
+        for target in ["dir/", "dir/.", "dir/.."] {
+            assert!(!suffixes("link", EntryType::Hardlink, Some(target)));
+            // Symlink targets are not restricted.
+            assert!(suffixes("link", EntryType::Symlink, Some(target)));
+        }
+        assert!(suffixes("link", EntryType::Hardlink, Some("dir/file")));
+        assert!(suffixes("link", EntryType::Hardlink, None));
+    }
+
+    #[test]
+    fn relative_paths_drop_current_dir_components() {
+        assert_eq!(
+            checked_relative_path(Path::new("./one/./two/file"), 0).unwrap(),
+            Some(PathBuf::from("one/two/file"))
+        );
+        assert_eq!(
+            checked_relative_path(Path::new("dir/"), 0).unwrap(),
+            Some(PathBuf::from("dir"))
+        );
+    }
+
+    #[test]
+    fn relative_paths_strip_leading_components() {
+        assert_eq!(
+            checked_relative_path(Path::new("./one/two/file"), 2).unwrap(),
+            Some(PathBuf::from("file"))
+        );
+        assert_eq!(checked_relative_path(Path::new("one"), 1).unwrap(), None);
+        assert_eq!(
+            checked_relative_path(Path::new("one/two"), 5).unwrap(),
+            None
+        );
+        // Nothing but `.` is stripped away even with no stripping.
+        assert_eq!(checked_relative_path(Path::new("."), 0).unwrap(), None);
+        assert_eq!(checked_relative_path(Path::new("./"), 0).unwrap(), None);
+    }
+
+    #[test]
+    fn relative_paths_reject_absolute_paths() {
+        assert!(checked_relative_path(Path::new("/file"), 0).is_err());
+        assert!(checked_relative_path(Path::new("/file"), 1).is_err());
+        #[cfg(windows)]
+        assert!(checked_relative_path(Path::new(r"C:\file"), 0).is_err());
+    }
+
+    #[test]
+    fn relative_paths_reject_parent_components_anywhere() {
+        for path in ["..", "../file", "dir/../file", "dir/..", "a/b/../../c"] {
+            assert!(checked_relative_path(Path::new(path), 0).is_err(), "{path}");
+            // Stripping does not excuse traversal in the stripped part.
+            assert!(checked_relative_path(Path::new(path), 9).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn hardlink_targets_follow_entry_path_rules() {
+        assert_eq!(
+            checked_hardlink_target(Path::new("./pkg/bin/tool"), 1).unwrap(),
+            PathBuf::from("bin/tool")
+        );
+        assert!(checked_hardlink_target(Path::new("../outside"), 0).is_err());
+        assert!(checked_hardlink_target(Path::new("pkg/../../outside"), 0).is_err());
+        assert!(checked_hardlink_target(Path::new("/etc/passwd"), 0).is_err());
+    }
+
+    #[test]
+    fn hardlink_targets_may_not_be_stripped_away() {
+        assert!(checked_hardlink_target(Path::new("pkg"), 1).is_err());
+        assert!(checked_hardlink_target(Path::new("."), 0).is_err());
+    }
+
+    #[test]
+    fn windows_reserves_device_names_in_any_component() {
+        for path in [
+            "CON",
+            "con",
+            "CON.txt",
+            "con.tar.gz",
+            "dir/NUL",
+            "dir/aux.c",
+            "COM1",
+            "lpt9.log",
+            "PRN ",
+            "NUL.",
+            "NUL . ",
+            r"dir\CON",
+        ] {
+            assert!(is_windows_reserved_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "CONSOLE",
+            "console.txt",
+            "COM0",
+            "COM10",
+            "LPT",
+            "xNUL",
+            "dir/ordinary.txt",
+            ".CON",
+        ] {
+            assert!(!is_windows_reserved_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn windows_reserves_colons() {
+        assert!(is_windows_reserved_path(Path::new("dir/file:stream")));
+        assert!(is_windows_reserved_path(Path::new(
+            "dir::$INDEX_ALLOCATION"
+        )));
+        assert!(is_windows_reserved_path(Path::new("a:/b")));
+    }
+}
