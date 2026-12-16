@@ -134,6 +134,14 @@ no dependencies, and builds for targets with no filesystem, such as
 jdx-tar = { version = "1", default-features = false }
 ```
 
+Up to 1.1.3, jdx-tar had no features, so `default-features = false` changed
+nothing. A crate that set it and extracts archives must now add the feature:
+
+```toml
+[dependencies]
+jdx-tar = { version = "1", default-features = false, features = ["unpack"] }
+```
+
 ## Security
 
 Extraction is secure by default and has no insecure mode. Rejected: absolute
