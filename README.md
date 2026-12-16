@@ -91,6 +91,28 @@ acknowledgements); use `astral-tokio-tar` if you need an async API.
 - One dependency (`filetime`), `unsafe_code = "forbid"`, fuzzed with
   `cargo-fuzz`.
 
+## Cargo features
+
+- `unpack` (default): extraction to the filesystem (`Archive::unpack`,
+  `EntryUnpacker`, `UnpackOptions`) and the `filetime` dependency.
+
+With `default-features = false` the crate reads and writes archives only, has
+no dependencies, and builds for targets with no filesystem, such as
+`wasm32-unknown-unknown`:
+
+```toml
+[dependencies]
+jdx-tar = { version = "1", default-features = false }
+```
+
+Up to 1.1.3, jdx-tar had no features, so `default-features = false` changed
+nothing. A crate that set it and extracts archives must now add the feature:
+
+```toml
+[dependencies]
+jdx-tar = { version = "1", default-features = false, features = ["unpack"] }
+```
+
 ## Security
 
 Extraction is secure by default and has no insecure mode. Rejected: absolute
