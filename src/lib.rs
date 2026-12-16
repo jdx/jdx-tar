@@ -576,7 +576,7 @@ impl<R: Read> Entry<R> {
             let Shared { reader, parser, .. } = &mut *state;
             let n = reader.read(&mut buf[..want])?;
             if n == 0 {
-                return Err(error(ErrorKind::UnexpectedEof, "truncated sparse data"));
+                return Err(error(ErrorKind::UnexpectedEof, "truncated entry data"));
             }
             parser.consume_physical(n as u64);
             let bytes_read = parser.raw();
