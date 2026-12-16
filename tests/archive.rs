@@ -1,12 +1,14 @@
-use jdx_tar::{Archive, Builder, EntryUnpacker, SparseSegment, UnpackOptions};
-#[cfg(unix)]
+use jdx_tar::{Archive, Builder, SparseSegment};
+#[cfg(all(unix, feature = "unpack"))]
 use jdx_tar::{EntryType, SkipReason};
-#[cfg(unix)]
+#[cfg(feature = "unpack")]
+use jdx_tar::{EntryUnpacker, UnpackOptions};
+#[cfg(all(unix, feature = "unpack"))]
 use std::cell::RefCell;
 use std::io::{Cursor, Read};
-#[cfg(unix)]
+#[cfg(all(unix, feature = "unpack"))]
 use std::path::PathBuf;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "unpack"))]
 use std::rc::Rc;
 
 fn octal(field: &mut [u8], value: u64) {
@@ -40,7 +42,7 @@ fn finish_header(block: &mut [u8; 512]) {
     block[148..156].copy_from_slice(sum.as_bytes());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "unpack"))]
 fn link_header(name: &str, target: &str, kind: u8) -> [u8; 512] {
     let mut block = header(name, 0, kind);
     block[157..157 + target.len()].copy_from_slice(target.as_bytes());
@@ -216,6 +218,7 @@ fn empty_pax_numeric_records_delete_the_field() {
     assert_eq!(c.header().gid(), 0);
 }
 
+#[cfg(feature = "unpack")]
 #[test]
 fn global_pax_mtime_tombstone_persists_and_extraction_skips_the_time() {
     let mut tar = Vec::new();
@@ -280,6 +283,7 @@ fn pax_size_deletion_is_rejected() {
     assert!(entries.next().unwrap().is_err());
 }
 
+#[cfg(feature = "unpack")]
 #[test]
 fn securely_unpacks_selected_entries() {
     let mut tar = Vec::new();
@@ -308,6 +312,7 @@ fn securely_unpacks_selected_entries() {
     assert!(!temp.path().join("whiteout").exists());
 }
 
+#[cfg(feature = "unpack")]
 #[test]
 fn entry_unpack_handles_sparse_data_and_rejects_traversal() {
     let mut sparse = Vec::new();
@@ -345,7 +350,7 @@ fn entry_unpack_handles_sparse_data_and_rejects_traversal() {
     assert!(unpacker.unpack(&mut entry).is_err());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "unpack"))]
 #[test]
 fn entry_unpack_rejects_symlinked_parent() {
     let temp = tempfile::tempdir().unwrap();
@@ -363,6 +368,7 @@ fn entry_unpack_rejects_symlinked_parent() {
     assert!(!outside.path().join("escape").exists());
 }
 
+#[cfg(feature = "unpack")]
 #[test]
 fn entry_unpacker_defers_directory_metadata_until_finish() {
     let mut tar = Vec::new();
@@ -501,6 +507,7 @@ fn reads_old_gnu_sparse() {
     assert_eq!(body.len(), 16);
 }
 
+#[cfg(feature = "unpack")]
 #[test]
 fn secure_unpack_strips_after_sparse_name_resolution() {
     let mut tar = Vec::new();
@@ -528,7 +535,7 @@ fn secure_unpack_strips_after_sparse_name_resolution() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "unpack"))]
 #[test]
 fn unpack_reports_callbacks_and_complete_summary() {
     let mut tar = Vec::new();
@@ -623,7 +630,17 @@ fn unpack_reports_callbacks_and_complete_summary() {
 }
 
 #[test]
-fn rejects_traversal_checksum_and_symlink_escape() {
+fn rejects_checksum_mismatch() {
+    let mut corrupt = header("file", 0, b'0').to_vec();
+    corrupt[0] ^= 1;
+    corrupt.resize(1536, 0);
+    let mut archive = Archive::new(Cursor::new(corrupt));
+    assert!(archive.entries().unwrap().next().unwrap().is_err());
+}
+
+#[cfg(feature = "unpack")]
+#[test]
+fn rejects_traversal_and_symlink_escape() {
     let mut traversal = Vec::new();
     append_entry(&mut traversal, header("../outside", 1, b'0'), b"x");
     terminate(&mut traversal);
@@ -633,12 +650,6 @@ fn rejects_traversal_checksum_and_symlink_escape() {
             .unpack(temp.path(), &mut UnpackOptions::default())
             .is_err()
     );
-
-    let mut corrupt = header("file", 0, b'0').to_vec();
-    corrupt[0] ^= 1;
-    corrupt.resize(1536, 0);
-    let mut archive = Archive::new(Cursor::new(corrupt));
-    assert!(archive.entries().unwrap().next().unwrap().is_err());
 
     let mut links = Vec::new();
     let mut symlink = header("link", 0, b'2');
@@ -654,10 +665,10 @@ fn rejects_traversal_checksum_and_symlink_escape() {
     );
 }
 
+#[cfg(feature = "unpack")]
 #[test]
-fn rejects_absolute_oversized_truncated_and_invalid_sparse_inputs() {
+fn rejects_absolute_paths() {
     let temp = tempfile::tempdir().unwrap();
-
     let mut absolute = Vec::new();
     append_entry(&mut absolute, header("/outside", 1, b'0'), b"x");
     terminate(&mut absolute);
@@ -666,7 +677,10 @@ fn rejects_absolute_oversized_truncated_and_invalid_sparse_inputs() {
             .unpack(temp.path(), &mut UnpackOptions::default())
             .is_err()
     );
+}
 
+#[test]
+fn rejects_oversized_truncated_and_invalid_sparse_inputs() {
     let mut oversized_metadata = header("PaxHeaders/huge", 1024 * 1024 + 1, b'x').to_vec();
     oversized_metadata.resize(1536, 0);
     let mut archive = Archive::new(Cursor::new(oversized_metadata));

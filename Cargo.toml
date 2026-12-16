@@ -13,13 +13,24 @@ keywords = ["tar", "archive", "sparse", "extract"]
 categories = ["compression", "filesystem"]
 exclude = ["tests/fixtures/**"]
 
+[features]
+default = ["unpack"]
+## Extraction to the filesystem: `Archive::unpack`, `EntryUnpacker`, and
+## `UnpackOptions`. Without it the crate only reads and writes archives, and
+## builds for targets with no filesystem, such as `wasm32-unknown-unknown`.
+unpack = ["dep:filetime"]
+
 [dependencies]
-filetime = "0.2.25"
+filetime = { version = "0.2.25", optional = true }
 
 [dev-dependencies]
 flate2 = "1"
 tar = "0.4"
 tempfile = "3.15"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
 unsafe_code = "forbid"
