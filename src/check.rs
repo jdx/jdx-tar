@@ -3,6 +3,13 @@
 //! They need no filesystem and no `unpack` feature, so a caller that only
 //! lists an archive can tell which entries extraction would write, where, and
 //! which it would reject. The unpacker calls these same functions.
+//!
+//! Paths are split into components the way the platform the code runs on
+//! splits them: `\` separates components only on Windows, and elsewhere is
+//! part of a name. A caller on Unix or WebAssembly therefore agrees with
+//! extraction on Unix, but can disagree with extraction on Windows about an
+//! entry whose name holds a `\`, for example on what `strip_components`
+//! removes. `is_windows_reserved_path` is the exception: it splits on both.
 
 use super::format::path_requires_directory;
 use super::{EntryType, Result, invalid};
@@ -59,6 +66,13 @@ pub fn check_directory_suffixes(
 /// whole path; extraction then skips the entry as
 /// `SkipReason::Stripped`.
 ///
+/// Components are split as on the platform the code runs on: `\` separates
+/// them only on Windows, and elsewhere is part of a name. A caller on Unix or
+/// WebAssembly therefore agrees with extraction on Unix, but can disagree
+/// with extraction on Windows about an entry whose name holds a `\`, for
+/// example on what `strip_components` removes. The same holds for
+/// [`check_directory_suffixes`] and [`checked_hardlink_target`].
+///
 /// # Errors
 ///
 /// Returns [`ErrorKind::InvalidData`](std::io::ErrorKind::InvalidData) for an
@@ -95,7 +109,17 @@ pub fn checked_relative_path(path: &Path, strip_components: usize) -> Result<Opt
     if strip_components >= clean.len() {
         return Ok(None);
     }
-    Ok(Some(clean.into_iter().skip(strip_components).collect()))
+    let relative: PathBuf = clean.into_iter().skip(strip_components).collect();
+    // A component that was ordinary inside the full path can parse
+    // differently once it starts the path: on Windows, `prefix/C:foo`
+    // stripped of one component is `C:foo`, which names a drive.
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(invalid("archive path traversal rejected"));
+    }
+    Ok(Some(relative))
 }
 
 /// Returns the path, relative to the destination, of the file a hard link
@@ -285,6 +309,26 @@ mod tests {
         assert!(checked_relative_path(Path::new("/file"), 1).is_err());
         #[cfg(windows)]
         assert!(checked_relative_path(Path::new(r"C:\file"), 0).is_err());
+    }
+
+    #[test]
+    fn stripping_cannot_expose_a_drive_prefix() {
+        // On Windows `C:foo` is an ordinary component inside the path, but a
+        // drive-relative path once it comes first.
+        let stripped = checked_relative_path(Path::new("prefix/C:foo"), 1);
+        let hardlink = checked_hardlink_target(Path::new("prefix/C:foo"), 1);
+        if cfg!(windows) {
+            assert!(stripped.is_err());
+            assert!(hardlink.is_err());
+            assert!(checked_relative_path(Path::new("a/C:/b"), 1).is_err());
+        } else {
+            assert_eq!(stripped.unwrap(), Some(PathBuf::from("C:foo")));
+            assert_eq!(hardlink.unwrap(), PathBuf::from("C:foo"));
+        }
+        assert_eq!(
+            checked_relative_path(Path::new("prefix/dir/file"), 1).unwrap(),
+            Some(PathBuf::from("dir/file"))
+        );
     }
 
     #[test]

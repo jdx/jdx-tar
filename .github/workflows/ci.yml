@@ -19,12 +19,14 @@ jobs:
       - run: cargo test --all-features
       - run: cargo test --no-default-features
 
-  # Without the default `unpack` feature the crate only reads and writes
-  # archives, which works on targets with no filesystem of their own, such as
-  # wasm32 in a Cloudflare Worker.
+  # Reading archives works on targets with no filesystem of their own, such as
+  # wasm32 in a Cloudflare Worker. Without the default `unpack` feature the
+  # crate leaves out extraction entirely; with it, unpacking a symlink fails
+  # there with `ErrorKind::Unsupported`.
   wasm32:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo clippy --lib --no-default-features --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
