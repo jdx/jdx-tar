@@ -1,6 +1,7 @@
+use super::check::{reject_drive_prefix, stripped_relative_path};
 use super::{
-    Archive, Entry, EntryType, Result, check_directory_suffixes, checked_hardlink_target,
-    checked_relative_path, error, invalid, is_windows_reserved_path,
+    Archive, Entry, EntryType, Result, check_directory_suffixes, checked_hardlink_target, error,
+    invalid, is_windows_reserved_path,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -302,7 +303,7 @@ pub(super) fn unpack_archive<R: Read>(
             root_identity.check(&root)?;
         }
         progress.boundary(entry.bytes_read())?;
-        let Some(relative) = checked_relative_path(&original, opts.strip_components)? else {
+        let Some(relative) = stripped_relative_path(&original, opts.strip_components)? else {
             summary.skipped.push(SkippedEntry {
                 path: original,
                 reason: SkipReason::Stripped,
@@ -316,6 +317,9 @@ pub(super) fn unpack_archive<R: Read>(
             });
             continue;
         }
+        // A drive-like name always has a colon, so on Windows it was skipped
+        // above as reserved; this check cannot fail anywhere else.
+        let relative = reject_drive_prefix(relative)?;
         if matches!(
             entry.meta.kind,
             EntryType::CharDevice | EntryType::BlockDevice | EntryType::Fifo
@@ -515,7 +519,7 @@ pub(super) fn unpack_entry<R: Read>(
         root_guard: Some((root, root_identity)),
     };
     progress.boundary(entry.bytes_read())?;
-    let Some(relative) = checked_relative_path(&original, opts.strip_components)? else {
+    let Some(relative) = stripped_relative_path(&original, opts.strip_components)? else {
         summary.skipped.push(SkippedEntry {
             path: original,
             reason: SkipReason::Stripped,
@@ -529,6 +533,9 @@ pub(super) fn unpack_entry<R: Read>(
         });
         return Ok(summary);
     }
+    // A drive-like name always has a colon, so on Windows it was skipped
+    // above as reserved; this check cannot fail anywhere else.
+    let relative = reject_drive_prefix(relative)?;
     if matches!(
         entry.meta.kind,
         EntryType::CharDevice | EntryType::BlockDevice | EntryType::Fifo
