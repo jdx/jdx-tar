@@ -743,14 +743,10 @@ fn preflight_hardlink_source<R: Read>(
         .header
         .link_name()
         .ok_or_else(|| invalid("hardlink lacks target"))?;
+    // On Windows this also rejects a reserved target, so a drive-like
+    // component such as `C:foo` cannot make the `push` below replace the
+    // destination path and look outside it.
     let relative = checked_hardlink_target(&target, strip_components)?;
-    // On Windows a reserved target names nothing extraction can have written:
-    // an entry with that path is skipped. A drive-like component such as
-    // `C:foo` would also make the `push` below replace the destination path,
-    // so the checks would look outside it.
-    if is_reserved_path(&relative) {
-        return Err(invalid("hardlink target is a reserved Windows name"));
-    }
     let mut source = root.to_path_buf();
     if let Some(parent) = relative.parent() {
         // A missing source is an error, never a reason to create its parents.

@@ -12,6 +12,14 @@
 //! removes. Two exceptions: `is_windows_reserved_path` splits on both `/`
 //! and `\` everywhere, and `check_directory_suffixes` looks only at `/`
 //! everywhere, so on Windows a name ending in `\.` passes it.
+//!
+//! On targets other than Unix, `Entry::path` and `Header::link_name` decode
+//! names as UTF-8, replacing invalid bytes, so two names that differ only in
+//! invalid bytes become the same path there, while Unix extraction keeps
+//! them apart. A listing there cannot tell such names apart.
+//!
+//! [`checked_relative_path`] returns an error for one entry that Windows
+//! extraction skips instead; its documentation says which.
 
 use super::format::path_requires_directory;
 use super::{EntryType, Result, invalid};
@@ -175,13 +183,24 @@ pub(crate) fn reject_drive_prefix(relative: PathBuf) -> Result<PathBuf> {
 /// beneath the destination, reached without symlinks; that part needs the
 /// filesystem and is not checked here.
 ///
+/// On Windows the target also may not be reserved
+/// ([`is_windows_reserved_path`]): extraction there skips any entry with
+/// such a path, so it cannot have written the target. Unlike a reserved
+/// entry path, which extraction skips, a reserved target is an error.
+///
+/// Extraction also refuses a link whose target is its own output path. Where
+/// that is a matter of the names alone, compare this function's result with
+/// [`checked_relative_path`]'s for the entry; aliases only the filesystem
+/// knows of (case or Unicode forms) are caught by extraction.
+///
 /// Symbolic-link targets are not restricted: a symlink may point anywhere,
 /// and extraction never writes through one.
 ///
 /// # Errors
 ///
 /// Returns [`ErrorKind::InvalidData`](std::io::ErrorKind::InvalidData) for an
-/// absolute or traversing target, or one that stripping removes.
+/// absolute or traversing target, one that stripping removes, or on Windows
+/// a reserved one.
 ///
 /// # Examples
 ///
@@ -198,8 +217,12 @@ pub(crate) fn reject_drive_prefix(relative: PathBuf) -> Result<PathBuf> {
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn checked_hardlink_target(target: &Path, strip_components: usize) -> Result<PathBuf> {
-    checked_relative_path(target, strip_components)?
-        .ok_or_else(|| invalid("hardlink target was stripped away"))
+    let relative = checked_relative_path(target, strip_components)?
+        .ok_or_else(|| invalid("hardlink target was stripped away"))?;
+    if cfg!(windows) && is_windows_reserved_path(&relative) {
+        return Err(invalid("hardlink target is a reserved Windows name"));
+    }
+    Ok(relative)
 }
 
 /// Whether Windows reserves a component of `path`, so that extraction on
@@ -207,7 +230,7 @@ pub fn checked_hardlink_target(target: &Path, strip_components: usize) -> Result
 ///
 /// A component is reserved when it contains `:` (an NTFS alternate data
 /// stream), or when its name before the first `.`, ignoring trailing spaces
-/// and dots, is a device name such as `CON`, `NUL`, `COM1`, or `LPT1`, in any
+/// and dots, is a device name such as `CON`, `NUL`, `COM1`, `LPT1`, or `COM¹`, in any
 /// case. Both `/` and `\` separate components, as on Windows. Extraction on
 /// other platforms reserves nothing and does not call this.
 ///
@@ -267,6 +290,13 @@ fn is_windows_reserved_component(value: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            // Windows reserves these superscript forms too.
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
     )
 }
 
@@ -376,13 +406,18 @@ mod tests {
             assert_eq!(inner, PathBuf::from(r"prefix\C:foo"));
             assert_eq!(inner.components().count(), 2);
             assert!(is_windows_reserved_path(&inner));
-            assert_eq!(
-                checked_hardlink_target(Path::new("x/C:foo"), 0).unwrap(),
-                PathBuf::from(r"x\C:foo")
-            );
+            // A reserved target is an error: extraction skips the entry with
+            // that path, so it can never have written the target.
+            assert!(checked_hardlink_target(Path::new("x/C:foo"), 0).is_err());
+            assert!(checked_hardlink_target(Path::new("dir/con.txt"), 0).is_err());
         } else {
             assert_eq!(stripped.unwrap(), Some(PathBuf::from("C:foo")));
             assert_eq!(hardlink.unwrap(), PathBuf::from("C:foo"));
+            // Elsewhere nothing is reserved.
+            assert_eq!(
+                checked_hardlink_target(Path::new("dir/con.txt"), 0).unwrap(),
+                PathBuf::from("dir/con.txt")
+            );
         }
         assert_eq!(
             checked_relative_path(Path::new("prefix/dir/file"), 1).unwrap(),
@@ -433,6 +468,12 @@ mod tests {
             "NUL .txt",
             "con  .tar.gz",
             r"dir\CON",
+            "COM¹",
+            "com².txt",
+            "dir/COM³",
+            "LPT¹.log",
+            "lpt²",
+            "LPT³ .txt",
         ] {
             assert!(is_windows_reserved_path(Path::new(path)), "{path}");
         }
@@ -441,6 +482,8 @@ mod tests {
             "console.txt",
             "COM0",
             "COM10",
+            "COM⁴",
+            "LPT¹0",
             "LPT",
             "xNUL",
             "dir/ordinary.txt",
