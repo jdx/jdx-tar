@@ -188,6 +188,11 @@ pub(crate) fn reject_drive_prefix(relative: PathBuf) -> Result<PathBuf> {
 /// such a path, so it cannot have written the target. Unlike a reserved
 /// entry path, which extraction skips, a reserved target is an error.
 ///
+/// Extraction also refuses a link whose target is its own output path. Where
+/// that is a matter of the names alone, compare this function's result with
+/// [`checked_relative_path`]'s for the entry; aliases only the filesystem
+/// knows of (case or Unicode forms) are caught by extraction.
+///
 /// Symbolic-link targets are not restricted: a symlink may point anywhere,
 /// and extraction never writes through one.
 ///
@@ -225,7 +230,7 @@ pub fn checked_hardlink_target(target: &Path, strip_components: usize) -> Result
 ///
 /// A component is reserved when it contains `:` (an NTFS alternate data
 /// stream), or when its name before the first `.`, ignoring trailing spaces
-/// and dots, is a device name such as `CON`, `NUL`, `COM1`, or `LPT1`, in any
+/// and dots, is a device name such as `CON`, `NUL`, `COM1`, `LPT1`, or `COM¹`, in any
 /// case. Both `/` and `\` separate components, as on Windows. Extraction on
 /// other platforms reserves nothing and does not call this.
 ///
@@ -285,6 +290,13 @@ fn is_windows_reserved_component(value: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            // Windows reserves these superscript forms too.
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
     )
 }
 
@@ -456,6 +468,12 @@ mod tests {
             "NUL .txt",
             "con  .tar.gz",
             r"dir\CON",
+            "COM¹",
+            "com².txt",
+            "dir/COM³",
+            "LPT¹.log",
+            "lpt²",
+            "LPT³ .txt",
         ] {
             assert!(is_windows_reserved_path(Path::new(path)), "{path}");
         }
@@ -464,6 +482,8 @@ mod tests {
             "console.txt",
             "COM0",
             "COM10",
+            "COM⁴",
+            "LPT¹0",
             "LPT",
             "xNUL",
             "dir/ordinary.txt",
