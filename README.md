@@ -21,6 +21,39 @@ println!("extracted {} files", summary.files);
 Input is anything that implements `Read`. Decompression is the caller's
 responsibility: wrap the file in a gzip/xz/zstd decoder first.
 
+Where input arrives in chunks and nothing can block on `Read`, such as a
+WebAssembly module receiving a streamed download, feed the bytes to a
+`PushArchive` instead. It runs the same parser as `Archive`, so it accepts
+and rejects the same archives, and it buffers only headers and metadata
+records, never entry data:
+
+```rust
+use jdx_tar::{Event, PushArchive};
+
+let chunks: Vec<&[u8]> = Vec::new(); // the decompressed archive, as it arrives
+let mut archive = PushArchive::new();
+let mut on_event = |event: Event<'_>| {
+    match event {
+        Event::Entry(entry) => println!("{} ({} bytes)", entry.path()?.display(), entry.size()),
+        Event::Data(bytes) => { /* the entry's logical contents, holes as zeroes */ }
+        Event::EntryEnd | Event::End => {}
+        _ => {}
+    }
+    Ok(())
+};
+for chunk in chunks {
+    archive.feed(chunk, &mut on_event)?;
+}
+archive.finish(&mut on_event)?; // errors if the input stopped mid-entry
+# Ok::<(), std::io::Error>(())
+```
+
+Like `Archive`, `finish` accepts an archive that ends between entries
+without its end-of-archive marker, as many tar writers produce. A download
+cut off exactly between two entries therefore finishes without error. Check
+that the whole download arrived, for example by its length or checksum,
+before trusting what was read.
+
 Archives can also be written to any `Write` implementation:
 
 ```rust
@@ -79,6 +112,8 @@ acknowledgements); use `astral-tokio-tar` if you need an async API.
   data-extent map is available via `sparse_map()`. Paths are fully resolved
   across long names, PAX overrides, and sparse name un-mangling, so you never
   see `GNUSparseFile.0/...`.
+- `PushArchive` parses input fed in chunks, with the same parser as the
+  `Read`-based `Archive`, for callers that cannot block on reads.
 - `EntryUnpacker` securely extracts selected entries, letting callers inspect
   or skip entries while retaining the same path, symlink, sparse-file, and
   deferred-directory-metadata handling as whole-archive extraction.

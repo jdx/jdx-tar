@@ -14,6 +14,8 @@
 mod builder;
 mod check;
 mod format;
+mod parser;
+mod push;
 #[cfg(feature = "unpack")]
 mod unpack;
 
@@ -34,11 +36,9 @@ pub use check::{
     check_directory_suffixes, checked_hardlink_target, checked_relative_path,
     is_windows_reserved_path,
 };
-use format::{
-    apply_pax_header, bytes_to_path, parse_decimal, parse_header, parse_number, parse_pax,
-    parse_sparse_csv, parse_sparse_pairs, pax_text_checked, pax_u64_checked, pax_value,
-    push_sparse_pair, trim_metadata, validate_sparse, verify_checksum,
-};
+use format::bytes_to_path;
+use parser::{Item, Parser, Piece};
+pub use push::{Event, PushArchive};
 #[cfg(feature = "unpack")]
 #[cfg_attr(docsrs, doc(cfg(feature = "unpack")))]
 pub use unpack::{
@@ -239,85 +239,118 @@ impl Header {
     }
 }
 
-struct ReaderState<R> {
+/// The pull reader's shared state: the input, the parser, and which entry is
+/// current.
+struct Shared<R> {
     reader: R,
-    raw_bytes: u64,
-    pending: u64,
-    padding: u64,
+    parser: Parser,
     generation: u64,
+    scratch: Vec<u8>,
 }
 
-impl<R: Read> ReaderState<R> {
-    fn read_counted(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.reader.read(buf)?;
-        self.raw_bytes = self.raw_bytes.saturating_add(n as u64);
-        Ok(n)
-    }
-
-    fn read_exact_counted(&mut self, mut buf: &mut [u8]) -> io::Result<()> {
-        while !buf.is_empty() {
-            let n = self.read_counted(buf)?;
-            if n == 0 {
-                return Err(error(ErrorKind::UnexpectedEof, "truncated tar archive"));
+impl<R: Read> Shared<R> {
+    /// Reads until the parser produces the next member, skipping whatever is
+    /// left of the current one. Never reads past what the parser asks for.
+    fn next_metadata(&mut self) -> Result<Option<EntryMetadata>> {
+        let Self {
+            reader,
+            parser,
+            scratch,
+            ..
+        } = self;
+        loop {
+            if parser.is_end() {
+                return Ok(None);
             }
-            buf = &mut buf[n..];
+            // Skipped data is discarded, so it is read in large pieces even
+            // when a sparse entry stores many small extents.
+            let want = parser.wanted_for_skip().min(scratch.len());
+            let n = if want == 0 {
+                0
+            } else {
+                let n = reader.read(&mut scratch[..want])?;
+                if n == 0 {
+                    // An input that has not started yet may still grow, so
+                    // leave the parser where a later iterator can read it.
+                    if parser.raw() != 0 {
+                        parser.eof()?;
+                    }
+                    return Ok(None);
+                }
+                n
+            };
+            let mut input = &scratch[..n];
+            loop {
+                let (used, item) = parser.advance(input)?;
+                input = &input[used..];
+                match item {
+                    Some(Item::Entry(metadata)) => {
+                        debug_assert!(input.is_empty(), "a header ends what the parser asked for");
+                        return Ok(Some(metadata));
+                    }
+                    Some(Item::End) => return Ok(None),
+                    Some(Item::Data(_) | Item::Hole(_) | Item::EntryEnd) | None => {}
+                }
+                if input.is_empty() {
+                    break;
+                }
+                debug_assert!(
+                    used != 0 || item.is_some(),
+                    "the parser consumes what it asked for"
+                );
+            }
         }
-        Ok(())
     }
 
-    fn skip(&mut self, mut amount: u64) -> io::Result<()> {
-        let mut buf = [0_u8; 8192];
-        while amount != 0 {
-            let want = usize::try_from(amount.min(buf.len() as u64)).unwrap_or(buf.len());
-            self.read_exact_counted(&mut buf[..want])?;
-            amount -= want as u64;
-        }
-        Ok(())
+    /// The parser's position: archive bytes consumed and the logical offset in
+    /// the current entry's data, which a sparse hole advances without input,
+    /// or `None` once it has left that data, which an entry with no stored
+    /// bytes left does without input too.
+    fn position(&self) -> (u64, Option<u64>) {
+        (self.parser.raw(), self.parser.data_position())
     }
 
-    fn finish_entry(&mut self) -> io::Result<()> {
-        self.skip(self.pending)?;
-        self.pending = 0;
-        self.skip(self.padding)?;
-        self.padding = 0;
-        Ok(())
-    }
-
-    fn read_entry_data(&mut self, generation: u64, buf: &mut [u8]) -> io::Result<usize> {
-        if generation != self.generation {
-            return Err(error(
-                ErrorKind::InvalidInput,
-                "entry is stale because iteration advanced",
-            ));
+    /// Reads the current entry's next logical bytes into `buf`.
+    fn read_data(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.parser.data_piece() {
+            None => self.parser.check_not_failed().map(|()| 0),
+            Some(Piece::Finished) => Ok(0),
+            Some(Piece::Hole(len)) => {
+                let n = usize::try_from(len).map_or(buf.len(), |len| len.min(buf.len()));
+                buf[..n].fill(0);
+                self.parser.consume_hole(n as u64);
+                Ok(n)
+            }
+            Some(Piece::Physical(len)) => {
+                let want = usize::try_from(len).map_or(buf.len(), |len| len.min(buf.len()));
+                let n = self.reader.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(error(ErrorKind::UnexpectedEof, "truncated entry data"));
+                }
+                self.parser.consume_physical(n as u64);
+                Ok(n)
+            }
         }
-        let want = usize::try_from(self.pending.min(buf.len() as u64)).unwrap_or(buf.len());
-        if want == 0 {
-            return Ok(0);
-        }
-        let n = self.read_counted(&mut buf[..want])?;
-        if n == 0 {
-            return Err(error(ErrorKind::UnexpectedEof, "truncated entry data"));
-        }
-        self.pending -= n as u64;
-        Ok(n)
     }
 }
 
 /// A tar archive over a non-seekable input stream.
+///
+/// To parse input that arrives in chunks rather than through [`Read`], use
+/// [`PushArchive`]; both share one parser.
 pub struct Archive<R: Read> {
-    state: Rc<RefCell<ReaderState<R>>>,
+    state: Rc<RefCell<Shared<R>>>,
 }
 
 impl<R: Read> Archive<R> {
     /// Creates an archive reader. Compression must already have been removed.
     pub fn new(reader: R) -> Self {
         Self {
-            state: Rc::new(RefCell::new(ReaderState {
+            state: Rc::new(RefCell::new(Shared {
                 reader,
-                raw_bytes: 0,
-                pending: 0,
-                padding: 0,
+                parser: Parser::new(),
                 generation: 0,
+                scratch: vec![0; 8192],
             })),
         }
     }
@@ -328,7 +361,7 @@ impl<R: Read> Archive<R> {
     ///
     /// Returns an error if a previous iterator has consumed archive bytes.
     pub fn entries(&mut self) -> Result<Entries<'_, R>> {
-        if self.state.borrow().raw_bytes != 0 {
+        if self.state.borrow().parser.raw() != 0 {
             return Err(error(
                 ErrorKind::InvalidInput,
                 "cannot restart entry iteration after consuming archive bytes",
@@ -337,13 +370,6 @@ impl<R: Read> Archive<R> {
         Ok(Entries {
             state: Rc::clone(&self.state),
             done: false,
-            zero_blocks: 0,
-            global_pax: BTreeMap::new(),
-            pending_global_pax_bytes: 0,
-            global_pax_snapshot: None,
-            local_pax: None,
-            long_name: None,
-            long_link: None,
             marker: PhantomData,
         })
     }
@@ -367,15 +393,8 @@ impl<R: Read> Archive<R> {
 
 /// Streaming iterator returned by [`Archive::entries`].
 pub struct Entries<'a, R: Read> {
-    state: Rc<RefCell<ReaderState<R>>>,
+    state: Rc<RefCell<Shared<R>>>,
     done: bool,
-    zero_blocks: u8,
-    global_pax: BTreeMap<String, Vec<u8>>,
-    pending_global_pax_bytes: u64,
-    global_pax_snapshot: Option<Rc<PaxLayer>>,
-    local_pax: Option<Vec<(String, Vec<u8>)>>,
-    long_name: Option<Vec<u8>>,
-    long_link: Option<Vec<u8>>,
     marker: PhantomData<&'a mut Archive<R>>,
 }
 
@@ -386,8 +405,26 @@ impl<R: Read> Iterator for Entries<'_, R> {
         if self.done {
             return None;
         }
-        match self.next_entry() {
-            Ok(Some(entry)) => Some(Ok(entry)),
+        let (result, generation) = {
+            let mut state = self.state.borrow_mut();
+            let before = state.position();
+            let result = state.next_metadata();
+            // A read that failed before the skip moved leaves the current
+            // entry readable, as it was.
+            if result.is_ok() || state.position() != before {
+                state.generation = state.generation.wrapping_add(1);
+            }
+            (result, state.generation)
+        };
+        match result {
+            Ok(Some(meta)) => Some(Ok(Entry {
+                state: Rc::clone(&self.state),
+                meta,
+                logical_pos: 0,
+                generation,
+                #[cfg(feature = "unpack")]
+                extraction_started: false,
+            })),
             Ok(None) => {
                 self.done = true;
                 None
@@ -400,466 +437,20 @@ impl<R: Read> Iterator for Entries<'_, R> {
     }
 }
 
-impl<R: Read> Entries<'_, R> {
-    #[allow(clippy::too_many_lines)]
-    fn next_entry(&mut self) -> Result<Option<Entry<R>>> {
-        loop {
-            let mut block = [0_u8; 512];
-            {
-                let mut state = self.state.borrow_mut();
-                state.finish_entry()?;
-                state.generation = state.generation.wrapping_add(1);
-                let mut first = [0_u8; 1];
-                let n = state.read_counted(&mut first)?;
-                if n == 0 {
-                    return self.finish_stream();
-                }
-                block[0] = first[0];
-                state.read_exact_counted(&mut block[1..])?;
-            }
-            if block.iter().all(|byte| *byte == 0) {
-                self.zero_blocks += 1;
-                if self.zero_blocks == 2 {
-                    return self.finish_stream();
-                }
-                continue;
-            }
-            if self.zero_blocks != 0 {
-                return Err(invalid(
-                    "tar zero block was not followed by a second zero block",
-                ));
-            }
-            self.zero_blocks = 0;
-            verify_checksum(&block)?;
-            let mut header = parse_header(&block)?;
-            let flag = header.type_flag;
-            let size = header.stored_size;
-
-            // Only the magic identifies the format, as in GNU tar and
-            // libarchive. Some writers emit other version bytes, such as
-            // Maven's plexus-archiver, which writes `ustar\0` with `\0\0`.
-            let magic = &block[257..263];
-            let is_ustar = magic == b"ustar\0";
-            let is_gnu = magic == b"ustar ";
-            if matches!(flag, b'x' | b'g') && !is_ustar {
-                return Err(invalid("PAX extension requires a USTAR carrier"));
-            }
-            if matches!(flag, b'L' | b'K') && !(is_ustar || is_gnu) {
-                return Err(invalid(
-                    "GNU long-name/link extension requires a USTAR or GNU carrier",
-                ));
-            }
-
-            if matches!(flag, b'x' | b'g' | b'L' | b'K') {
-                if size > MAX_METADATA_SIZE {
-                    return Err(error(
-                        ErrorKind::InvalidData,
-                        "tar metadata exceeds 1 MiB limit",
-                    ));
-                }
-                if flag == b'g' {
-                    let total = self
-                        .pending_global_pax_bytes
-                        .checked_add(size)
-                        .ok_or_else(|| invalid("global PAX metadata size overflow"))?;
-                    if total > MAX_METADATA_SIZE {
-                        return Err(invalid("pending global PAX metadata exceeds 1 MiB limit"));
-                    }
-                    self.pending_global_pax_bytes = total;
-                }
-                let payload = self.read_metadata(size)?;
-                match flag {
-                    b'x' => {
-                        if self.local_pax.is_some() {
-                            return Err(invalid("two local PAX headers describe one entry"));
-                        }
-                        self.local_pax = Some(parse_pax(&payload)?);
-                    }
-                    b'g' => {
-                        let records = parse_pax(&payload)?;
-                        // Sparse metadata describes one member, not an inherited default.
-                        if records
-                            .iter()
-                            .any(|(key, _)| key.starts_with("GNU.sparse."))
-                        {
-                            return Err(invalid("GNU sparse PAX metadata is not valid globally"));
-                        }
-                        for (key, value) in &records {
-                            self.global_pax.insert(key.clone(), value.clone());
-                        }
-                        if let Some(layer) = self.global_pax_snapshot.as_mut().and_then(Rc::get_mut)
-                        {
-                            layer.records.extend(records);
-                        } else {
-                            self.global_pax_snapshot = Some(Rc::new(PaxLayer {
-                                parent: self.global_pax_snapshot.take(),
-                                records: records.into_iter().collect(),
-                            }));
-                        }
-                    }
-                    b'L' => {
-                        if self.long_name.is_some() {
-                            return Err(invalid("two GNU long-name headers describe one entry"));
-                        }
-                        self.long_name = Some(trim_metadata(payload));
-                    }
-                    b'K' => {
-                        if self.long_link.is_some() {
-                            return Err(invalid("two GNU long-link headers describe one entry"));
-                        }
-                        self.long_link = Some(trim_metadata(payload));
-                    }
-                    _ => unreachable!(),
-                }
-                continue;
-            }
-
-            let pax_global = self.global_pax_snapshot.clone();
-            let pax_local = self.local_pax.take().unwrap_or_default();
-            let pax_local_keys = pax_local
-                .iter()
-                .map(|(key, _)| key.clone())
-                .collect::<BTreeSet<_>>();
-
-            // Resolve only fields used by header/sparse interpretation. Other
-            // global records remain shared until a caller requests them.
-            let mut pax = Vec::new();
-            for key in PAX_HEADER_KEYS {
-                if let Some(value) = self
-                    .global_pax
-                    .get(key)
-                    .filter(|_| !pax_local_keys.contains(key))
-                {
-                    pax.push((key.to_owned(), value.clone()));
-                }
-            }
-            for (key, value) in self.global_pax.range("GNU.sparse.".to_owned()..) {
-                if !key.starts_with("GNU.sparse.") {
-                    break;
-                }
-                if !pax_local_keys.contains(key) {
-                    pax.push((key.clone(), value.clone()));
-                }
-            }
-            pax.extend(
-                pax_local
-                    .iter()
-                    .filter(|(key, _)| {
-                        PAX_HEADER_KEYS.contains(&key.as_str()) || key.starts_with("GNU.sparse.")
-                    })
-                    .cloned(),
-            );
-            if self.long_name.is_some()
-                && pax_value(&pax, "path").is_some_and(|path| !path.is_empty())
-            {
-                return Err(invalid(
-                    "PAX path and GNU long-name describe the same entry",
-                ));
-            }
-            if self.long_link.is_some()
-                && pax_value(&pax, "linkpath").is_some_and(|link| !link.is_empty())
-            {
-                return Err(invalid(
-                    "PAX linkpath and GNU long-link describe the same entry",
-                ));
-            }
-            apply_pax_header(&mut header, &pax)?;
-            if let Some(name) = self.long_name.take() {
-                header.path = name;
-            }
-            if let Some(link) = self.long_link.take() {
-                header.link_name = Some(link);
-            }
-
-            // GNU sparse PAX archives use the tar header's size for the packed
-            // body. Some writers (notably Go's archive/tar) also emit a PAX
-            // `size` record containing the logical sparse size.
-            let pax_size = header.stored_size;
-            let has_pax_sparse = pax.iter().any(|(key, _)| key.starts_with("GNU.sparse."));
-            if has_pax_sparse && !matches!(flag, 0 | b'0' | b'7') {
-                return Err(invalid("GNU sparse PAX metadata requires a regular file"));
-            }
-            let physical_size = if has_pax_sparse { size } else { pax_size };
-            if matches!(flag, b'1'..=b'6') && (size != 0 || physical_size != 0) {
-                return Err(invalid("nonregular tar entry cannot carry payload"));
-            }
-            header.stored_size = physical_size;
-            let generation;
-            {
-                let mut state = self.state.borrow_mut();
-                state.pending = physical_size;
-                state.padding = padding(physical_size);
-                generation = state.generation;
-            }
-
-            let (sparse, logical_size) = if flag == b'S' {
-                self.parse_old_gnu_sparse(&block, physical_size)?
-            } else {
-                self.parse_pax_sparse(&pax, physical_size)?
-            };
-            if has_pax_sparse && pax_size != physical_size && pax_size != logical_size {
-                return Err(invalid(
-                    "GNU sparse PAX size conflicts with physical and logical sizes",
-                ));
-            }
-            if let Some(name) = pax_value(&pax, "GNU.sparse.name") {
-                header.path = name.to_vec();
-            }
-            if header.path.is_empty() && pax_value(&pax, "path").is_some_and(<[u8]>::is_empty) {
-                return Err(invalid("PAX path deletion leaves entry without a path"));
-            }
-            if matches!(flag, b'1' | b'2')
-                && pax_value(&pax, "linkpath").is_some_and(<[u8]>::is_empty)
-                && header.link_name.as_ref().is_none_or(Vec::is_empty)
-            {
-                return Err(invalid(
-                    "PAX linkpath deletion leaves link without a target",
-                ));
-            }
-            let kind = EntryType::from_flag(flag);
-            if header.path.is_empty() {
-                return Err(invalid("tar entry has an empty effective path"));
-            }
-            if header.path.contains(&0) {
-                return Err(invalid("tar entry path contains a NUL byte"));
-            }
-            if matches!(kind, EntryType::Symlink | EntryType::Hardlink)
-                && header
-                    .link_name
-                    .as_ref()
-                    .is_none_or(|target| target.is_empty() || target.contains(&0))
-            {
-                return Err(invalid("tar link entry has an empty or NUL-bearing target"));
-            }
-            self.pending_global_pax_bytes = 0;
-            return Ok(Some(Entry {
-                state: Rc::clone(&self.state),
-                header,
-                kind,
-                pax_global,
-                pax_local,
-                pax_local_keys,
-                sparse,
-                logical_size,
-                logical_pos: 0,
-                sparse_index: 0,
-                generation,
-                #[cfg(feature = "unpack")]
-                extraction_started: false,
-            }));
-        }
-    }
-
-    fn finish_stream(&self) -> Result<Option<Entry<R>>> {
-        if self.local_pax.is_some() || self.long_name.is_some() || self.long_link.is_some() {
-            return Err(invalid("extension entry was not followed by a member"));
-        }
-        Ok(None)
-    }
-
-    fn read_metadata(&self, size: u64) -> Result<Vec<u8>> {
-        let alloc =
-            usize::try_from(size).map_err(|_| invalid("metadata size cannot fit in memory"))?;
-        let mut payload = vec![0_u8; alloc];
-        let mut state = self.state.borrow_mut();
-        state.read_exact_counted(&mut payload)?;
-        state.skip(padding(size))?;
-        Ok(payload)
-    }
-
-    fn parse_old_gnu_sparse(
-        &self,
-        block: &[u8; 512],
-        physical: u64,
-    ) -> Result<(Option<Vec<SparseSegment>>, u64)> {
-        if &block[257..265] != b"ustar  \0" {
-            return Err(invalid("old GNU sparse entry lacks a GNU header"));
-        }
-        let mut map = Vec::new();
-        for chunk in block[386..482].as_chunks::<24>().0 {
-            if !push_sparse_pair(&mut map, &chunk[..12], &chunk[12..])? {
-                break;
-            }
-        }
-        let mut extended = block[482] != 0;
-        // Include the inline descriptors and each full continuation block.
-        let mut metadata_bytes = 96_u64;
-        while extended {
-            metadata_bytes = metadata_bytes
-                .checked_add(BLOCK)
-                .ok_or_else(|| invalid("old GNU sparse metadata size overflow"))?;
-            if metadata_bytes > MAX_METADATA_SIZE {
-                return Err(invalid("old GNU sparse metadata exceeds 1 MiB limit"));
-            }
-            let mut ext = [0_u8; 512];
-            self.state.borrow_mut().read_exact_counted(&mut ext)?;
-            for chunk in ext[..504].as_chunks::<24>().0 {
-                if !push_sparse_pair(&mut map, &chunk[..12], &chunk[12..])? {
-                    break;
-                }
-            }
-            extended = ext[504] != 0;
-            if map.len() > MAX_SPARSE_SEGMENTS {
-                return Err(invalid("sparse map has too many segments"));
-            }
-        }
-        let logical = parse_number(&block[483..495])?;
-        validate_sparse(&map, logical, physical, true)?;
-        Ok((Some(map), logical))
-    }
-
-    fn parse_pax_sparse(
-        &self,
-        pax: &[(String, Vec<u8>)],
-        physical: u64,
-    ) -> Result<(Option<Vec<SparseSegment>>, u64)> {
-        let has_sparse = pax.iter().any(|(key, _)| key.starts_with("GNU.sparse."));
-        if !has_sparse {
-            return Ok((None, physical));
-        }
-        let major = pax_text_checked(pax, "GNU.sparse.major")?;
-        let minor = pax_text_checked(pax, "GNU.sparse.minor")?;
-        if major == Some("1") && minor == Some("0") {
-            if pax.iter().any(|(key, _)| {
-                matches!(
-                    key.as_str(),
-                    "GNU.sparse.map"
-                        | "GNU.sparse.numblocks"
-                        | "GNU.sparse.offset"
-                        | "GNU.sparse.numbytes"
-                        | "GNU.sparse.size"
-                )
-            }) {
-                return Err(invalid(
-                    "GNU sparse 1.0 metadata mixes sparse representations",
-                ));
-            }
-            let logical = pax_u64_checked(pax, "GNU.sparse.realsize")?
-                .ok_or_else(|| invalid("PAX sparse 1.0 lacks GNU.sparse.realsize"))?;
-            let (map, map_bytes) = self.read_sparse_1_0_map()?;
-            let packed = physical
-                .checked_sub(map_bytes)
-                .ok_or_else(|| invalid("sparse map exceeds entry size"))?;
-            validate_sparse(&map, logical, packed, true)?;
-            return Ok((Some(map), logical));
-        }
-        let is_version_zero = major == Some("0") && matches!(minor, Some("0" | "1"));
-        if (major.is_some() || minor.is_some()) && !is_version_zero {
-            return Err(invalid(
-                "unsupported or contradictory GNU sparse PAX version",
-            ));
-        }
-        let size = pax_u64_checked(pax, "GNU.sparse.size")?;
-        let realsize = pax_u64_checked(pax, "GNU.sparse.realsize")?;
-        if size
-            .zip(realsize)
-            .is_some_and(|(size, realsize)| size != realsize)
-        {
-            return Err(invalid(
-                "GNU sparse PAX metadata has conflicting logical sizes",
-            ));
-        }
-        let logical = size
-            .or(realsize)
-            .ok_or_else(|| invalid("GNU sparse PAX metadata lacks logical size"))?;
-        let map = if let Some(value) = pax_text_checked(pax, "GNU.sparse.map")? {
-            if pax
-                .iter()
-                .any(|(key, _)| matches!(key.as_str(), "GNU.sparse.offset" | "GNU.sparse.numbytes"))
-            {
-                return Err(invalid("GNU sparse PAX metadata mixes maps and pairs"));
-            }
-            let map = parse_sparse_csv(value)?;
-            if pax_u64_checked(pax, "GNU.sparse.numblocks")?
-                .is_some_and(|count| usize::try_from(count).ok() != Some(map.len()))
-            {
-                return Err(invalid("GNU sparse PAX map count does not match"));
-            }
-            map
-        } else if let Some(count) = pax_u64_checked(pax, "GNU.sparse.numblocks")? {
-            parse_sparse_pairs(pax, count)?
-        } else {
-            return Err(invalid("orphaned GNU sparse PAX metadata"));
-        };
-        validate_sparse(&map, logical, physical, true)?;
-        Ok((Some(map), logical))
-    }
-
-    fn read_sparse_1_0_map(&self) -> Result<(Vec<SparseSegment>, u64)> {
-        let mut consumed = 0_u64;
-        let count = self.read_sparse_line(&mut consumed)?;
-        let count =
-            usize::try_from(count).map_err(|_| invalid("sparse segment count is too large"))?;
-        if count > MAX_SPARSE_SEGMENTS {
-            return Err(invalid("sparse map has too many segments"));
-        }
-        let mut map = Vec::new();
-        for _ in 0..count {
-            let offset = self.read_sparse_line(&mut consumed)?;
-            let len = self.read_sparse_line(&mut consumed)?;
-            map.push(SparseSegment { offset, len });
-        }
-        let map_bytes = consumed
-            .checked_add(padding(consumed))
-            .ok_or_else(|| invalid("sparse map overflow"))?;
-        let extra = map_bytes - consumed;
-        let mut state = self.state.borrow_mut();
-        if extra > state.pending {
-            return Err(invalid("sparse map exceeds entry size"));
-        }
-        state.skip(extra)?;
-        state.pending -= extra;
-        Ok((map, map_bytes))
-    }
-
-    fn read_sparse_line(&self, consumed: &mut u64) -> Result<u64> {
-        let mut digits = Vec::with_capacity(20);
-        loop {
-            if *consumed >= MAX_METADATA_SIZE {
-                return Err(invalid("GNU sparse 1.0 metadata exceeds 1 MiB limit"));
-            }
-            let mut byte = [0_u8; 1];
-            let mut state = self.state.borrow_mut();
-            if state.pending == 0 {
-                return Err(invalid("truncated GNU sparse 1.0 map"));
-            }
-            state.read_exact_counted(&mut byte)?;
-            state.pending -= 1;
-            drop(state);
-            *consumed += 1;
-            if byte[0] == b'\n' {
-                break;
-            }
-            if !byte[0].is_ascii_digit() || digits.len() == 20 {
-                return Err(invalid("invalid decimal in GNU sparse 1.0 map"));
-            }
-            digits.push(byte[0]);
-        }
-        if digits.is_empty() {
-            return Err(invalid("empty decimal in GNU sparse 1.0 map"));
-        }
-        parse_decimal(&digits)
-    }
-}
-
-/// A logical archive entry. Reading a sparse entry materializes holes as zeroes.
-pub struct Entry<R: Read> {
-    state: Rc<RefCell<ReaderState<R>>>,
+/// The resolved metadata of one archive entry, as the pull reader's
+/// [`Entry`] and the push reader's [`Event::Entry`] expose it.
+#[derive(Clone)]
+pub struct EntryMetadata {
     header: Header,
     kind: EntryType,
     pax_global: Option<Rc<PaxLayer>>,
     pax_local: PaxRecords,
     pax_local_keys: BTreeSet<String>,
-    sparse: Option<Vec<SparseSegment>>,
+    sparse: Option<Rc<[SparseSegment]>>,
     logical_size: u64,
-    logical_pos: u64,
-    sparse_index: usize,
-    generation: u64,
-    #[cfg(feature = "unpack")]
-    extraction_started: bool,
 }
 
-impl<R: Read> Entry<R> {
+impl EntryMetadata {
     /// Returns the parsed header.
     #[must_use]
     pub const fn header(&self) -> &Header {
@@ -872,6 +463,12 @@ impl<R: Read> Entry<R> {
     /// Reserved for platform-specific path conversion failures.
     pub fn path(&self) -> Result<Cow<'_, Path>> {
         Ok(bytes_to_path(&self.header.path))
+    }
+    /// Returns the final path as the bytes stored in the archive, after
+    /// long-name, PAX, and sparse-name resolution.
+    #[must_use]
+    pub fn path_bytes(&self) -> &[u8] {
+        &self.header.path
     }
     /// Returns this entry's type.
     #[must_use]
@@ -913,85 +510,143 @@ impl<R: Read> Entry<R> {
                 .map(|(key, value)| (key.as_str(), value.as_slice())),
         )
     }
+}
+
+impl std::fmt::Debug for EntryMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntryMetadata")
+            .field("path", &bytes_to_path(&self.header.path))
+            .field("entry_type", &self.kind)
+            .field("size", &self.logical_size)
+            .field("sparse_map", &self.sparse.as_deref())
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A logical archive entry. Reading a sparse entry materializes holes as zeroes.
+pub struct Entry<R: Read> {
+    state: Rc<RefCell<Shared<R>>>,
+    meta: EntryMetadata,
+    logical_pos: u64,
+    generation: u64,
+    #[cfg(feature = "unpack")]
+    extraction_started: bool,
+}
+
+impl<R: Read> Entry<R> {
+    /// Returns this entry's resolved metadata, the same type the push reader
+    /// reports in [`Event::Entry`].
+    #[must_use]
+    pub const fn metadata(&self) -> &EntryMetadata {
+        &self.meta
+    }
+    /// Returns the parsed header.
+    #[must_use]
+    pub const fn header(&self) -> &Header {
+        self.meta.header()
+    }
+    /// Returns the final path after long-name, PAX, and sparse-name resolution.
+    ///
+    /// # Errors
+    ///
+    /// Reserved for platform-specific path conversion failures.
+    pub fn path(&self) -> Result<Cow<'_, Path>> {
+        self.meta.path()
+    }
+    /// Returns this entry's type.
+    #[must_use]
+    pub const fn entry_type(&self) -> EntryType {
+        self.meta.entry_type()
+    }
+    /// Returns the logical size, including sparse holes.
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.meta.size()
+    }
+    /// Returns data extents for a sparse entry, or `None` for a dense entry.
+    #[must_use]
+    pub fn sparse_map(&self) -> Option<&[SparseSegment]> {
+        self.meta.sparse_map()
+    }
+    /// Iterates over effective PAX key/value records.
+    pub fn pax_extensions(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.meta.pax_extensions()
+    }
     /// Returns cumulative raw bytes consumed from the underlying stream.
     #[must_use]
     pub fn bytes_read(&self) -> u64 {
-        self.state.borrow().raw_bytes
+        self.state.borrow().parser.raw()
     }
 
-    fn read_physical(&mut self, buf: &mut [u8]) -> Result<usize> {
-        self.state
-            .borrow_mut()
-            .read_entry_data(self.generation, buf)
+    fn check_current(&self, state: &Shared<R>) -> io::Result<()> {
+        if self.generation != state.generation {
+            return Err(error(
+                ErrorKind::InvalidInput,
+                "entry is stale because iteration advanced",
+            ));
+        }
+        Ok(())
     }
 
+    /// Writes the entry's stored extents at their logical offsets, leaving
+    /// holes unwritten.
     #[cfg(feature = "unpack")]
     fn copy_sparse_to(
         &mut self,
         file: &mut File,
         progress: &mut ProgressReporter<'_>,
     ) -> Result<()> {
-        file.set_len(self.logical_size)?;
-        let map = self.sparse.clone().unwrap_or_default();
+        file.set_len(self.meta.logical_size)?;
         let mut buf = vec![0_u8; 64 * 1024];
-        for segment in map {
-            file.seek(SeekFrom::Start(segment.offset))?;
-            let mut remaining = segment.len;
-            while remaining != 0 {
-                let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-                let n = self.read_physical(&mut buf[..want])?;
-                if n == 0 {
-                    return Err(error(ErrorKind::UnexpectedEof, "truncated sparse data"));
+        let mut position = 0_u64;
+        loop {
+            let mut state = self.state.borrow_mut();
+            self.check_current(&state)?;
+            // Holes skipped before a stored extent stay undelivered until its
+            // read succeeds, so a failed read leaves the entry readable.
+            let mark = state.parser.hole_mark();
+            let len = loop {
+                match state.parser.data_piece() {
+                    None => return state.parser.check_not_failed(),
+                    Some(Piece::Finished) => return Ok(()),
+                    Some(Piece::Hole(len)) => state.parser.consume_hole(len),
+                    Some(Piece::Physical(len)) => break len,
                 }
-                file.write_all(&buf[..n])?;
-                remaining -= n as u64;
-                progress.update(self.bytes_read())?;
+            };
+            let offset = state.parser.data_offset();
+            let want = usize::try_from(len).map_or(buf.len(), |len| len.min(buf.len()));
+            let Shared { reader, parser, .. } = &mut *state;
+            let n = match reader.read(&mut buf[..want]) {
+                Ok(0) => Err(error(ErrorKind::UnexpectedEof, "truncated entry data")),
+                result => result,
             }
+            .inspect_err(|_| {
+                if let Some(mark) = mark {
+                    parser.rewind_holes(mark);
+                }
+            })?;
+            parser.consume_physical(n as u64);
+            let bytes_read = parser.raw();
+            drop(state);
+            if position != offset {
+                file.seek(SeekFrom::Start(offset))?;
+            }
+            file.write_all(&buf[..n])?;
+            position = offset + n as u64;
+            progress.update(bytes_read)?;
         }
-        Ok(())
     }
 }
 
 impl<R: Read> Read for Entry<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.logical_pos >= self.logical_size {
+        if buf.is_empty() || self.logical_pos >= self.meta.logical_size {
             return Ok(0);
         }
-        if self.generation != self.state.borrow().generation {
-            return Err(error(
-                ErrorKind::InvalidInput,
-                "entry is stale because iteration advanced",
-            ));
-        }
-        let remaining = self.logical_size - self.logical_pos;
-        let limit = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-        let Some(map) = self.sparse.as_ref() else {
-            let n = self.read_physical(&mut buf[..limit])?;
-            self.logical_pos += n as u64;
-            return Ok(n);
-        };
-        while self.sparse_index < map.len()
-            && self.logical_pos
-                >= map[self.sparse_index]
-                    .offset
-                    .saturating_add(map[self.sparse_index].len)
-        {
-            self.sparse_index += 1;
-        }
-        if self.sparse_index == map.len() || self.logical_pos < map[self.sparse_index].offset {
-            let hole_end = map
-                .get(self.sparse_index)
-                .map_or(self.logical_size, |segment| segment.offset);
-            let n =
-                usize::try_from((hole_end - self.logical_pos).min(limit as u64)).unwrap_or(limit);
-            buf[..n].fill(0);
-            self.logical_pos += n as u64;
-            return Ok(n);
-        }
-        let segment_end = map[self.sparse_index].offset + map[self.sparse_index].len;
-        let nmax =
-            usize::try_from((segment_end - self.logical_pos).min(limit as u64)).unwrap_or(limit);
-        let n = self.read_physical(&mut buf[..nmax])?;
+        let mut state = self.state.borrow_mut();
+        self.check_current(&state)?;
+        let n = state.read_data(buf)?;
         self.logical_pos += n as u64;
         Ok(n)
     }
