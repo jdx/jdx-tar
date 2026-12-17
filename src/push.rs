@@ -134,6 +134,11 @@ impl PushArchive {
     /// entries without its end-of-archive marker, and nothing if the marker
     /// was already seen.
     ///
+    /// Ending between entries is accepted, as [`Archive`](crate::Archive)
+    /// accepts it, so this cannot tell a complete archive from one cut off
+    /// between two entries. Check that the input is complete (its length or
+    /// checksum) before relying on what was read.
+    ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::UnexpectedEof`](std::io::ErrorKind::UnexpectedEof)

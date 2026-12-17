@@ -44,9 +44,15 @@ let mut on_event = |event: Event<'_>| {
 for chunk in chunks {
     archive.feed(chunk, &mut on_event)?;
 }
-archive.finish(&mut on_event)?; // errors if the input was truncated
+archive.finish(&mut on_event)?; // errors if the input stopped mid-entry
 # Ok::<(), std::io::Error>(())
 ```
+
+Like `Archive`, `finish` accepts an archive that ends between entries
+without its end-of-archive marker, as many tar writers produce. A download
+cut off exactly between two entries therefore finishes without error. Check
+that the whole download arrived, for example by its length or checksum,
+before trusting what was read.
 
 Archives can also be written to any `Write` implementation:
 
