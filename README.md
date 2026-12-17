@@ -122,6 +122,23 @@ maps, and inconsistent or orphaned sparse metadata such as `GNU.sparse.name`
 path-aliasing. Link targets may point outside the destination; archive
 entries are never written outside it.
 
+The path rules are also available as pure functions that need no filesystem
+and no `unpack` feature, so code that only lists an archive can tell which
+entries extraction would reject and where it would write the rest:
+`check_directory_suffixes`, `checked_relative_path` (absolute paths, `..`,
+and `strip_components`), `checked_hardlink_target`, and
+`is_windows_reserved_path`. The unpacker calls the same functions. Checks
+that depend on the destination tree, such as writes through symlinks and
+hard-link sources that must already exist, stay in the unpacker.
+
+The functions follow the platform they run on, so a listing agrees with
+extraction on the same platform. Elsewhere it can differ: only Windows
+splits names on `\`, and off Unix, names are decoded as UTF-8 with invalid
+bytes replaced. One case differs even on Windows: an entry whose first
+component after stripping names a drive (`prefix/C:foo` stripped of one) is
+an error from `checked_relative_path`, but extraction skips it as a reserved
+name. The functions' documentation gives the details.
+
 As with any path-based extraction API, callers should ensure no untrusted
 local process can modify the destination tree during extraction.
 

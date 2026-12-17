@@ -1,5 +1,8 @@
-use super::format::path_requires_directory;
-use super::{Archive, Entry, EntryType, Result, error, invalid};
+use super::check::{reject_drive_prefix, stripped_relative_path};
+use super::{
+    Archive, Entry, EntryType, Result, check_directory_suffixes, checked_hardlink_target, error,
+    invalid, is_windows_reserved_path,
+};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
@@ -300,7 +303,7 @@ pub(super) fn unpack_archive<R: Read>(
             root_identity.check(&root)?;
         }
         progress.boundary(entry.bytes_read())?;
-        let Some(relative) = secure_relative_path(&original, opts.strip_components)? else {
+        let Some(relative) = stripped_relative_path(&original, opts.strip_components)? else {
             summary.skipped.push(SkippedEntry {
                 path: original,
                 reason: SkipReason::Stripped,
@@ -314,6 +317,9 @@ pub(super) fn unpack_archive<R: Read>(
             });
             continue;
         }
+        // A drive-like name always has a colon, so on Windows it was skipped
+        // above as reserved; this check cannot fail anywhere else.
+        let relative = reject_drive_prefix(relative)?;
         if matches!(
             entry.kind,
             EntryType::CharDevice | EntryType::BlockDevice | EntryType::Fifo
@@ -508,7 +514,7 @@ pub(super) fn unpack_entry<R: Read>(
         root_guard: Some((root, root_identity)),
     };
     progress.boundary(entry.bytes_read())?;
-    let Some(relative) = secure_relative_path(&original, opts.strip_components)? else {
+    let Some(relative) = stripped_relative_path(&original, opts.strip_components)? else {
         summary.skipped.push(SkippedEntry {
             path: original,
             reason: SkipReason::Stripped,
@@ -522,6 +528,9 @@ pub(super) fn unpack_entry<R: Read>(
         });
         return Ok(summary);
     }
+    // A drive-like name always has a colon, so on Windows it was skipped
+    // above as reserved; this check cannot fail anywhere else.
+    let relative = reject_drive_prefix(relative)?;
     if matches!(
         entry.kind,
         EntryType::CharDevice | EntryType::BlockDevice | EntryType::Fifo
@@ -682,41 +691,11 @@ pub(super) fn unpack_entry<R: Read>(
 }
 
 fn validate_directory_suffixes<R: Read>(entry: &Entry<R>) -> Result<()> {
-    if entry.kind != EntryType::Directory && path_requires_directory(&entry.header.path) {
-        return Err(invalid(
-            "only a directory may have a directory-required path suffix",
-        ));
-    }
-    if entry.kind == EntryType::Hardlink
-        && entry
-            .header
-            .link_name
-            .as_deref()
-            .is_some_and(path_requires_directory)
-    {
-        return Err(invalid("hardlink target requires a directory"));
-    }
-    Ok(())
-}
-
-fn secure_relative_path(path: &Path, strip: usize) -> Result<Option<PathBuf>> {
-    if path.is_absolute() {
-        return Err(invalid("absolute archive path rejected"));
-    }
-    let mut clean = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(value) => clean.push(value.to_owned()),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(invalid("archive path traversal rejected"));
-            }
-        }
-    }
-    if strip >= clean.len() {
-        return Ok(None);
-    }
-    Ok(Some(clean.into_iter().skip(strip).collect()))
+    check_directory_suffixes(
+        &entry.path()?,
+        entry.kind,
+        entry.header.link_name().as_deref(),
+    )
 }
 
 fn ensure_safe_parents(root: &Path, relative: &Path) -> Result<()> {
@@ -753,8 +732,10 @@ fn preflight_hardlink_source<R: Read>(
         .header
         .link_name()
         .ok_or_else(|| invalid("hardlink lacks target"))?;
-    let relative = secure_relative_path(&target, strip_components)?
-        .ok_or_else(|| invalid("hardlink target was stripped away"))?;
+    // On Windows this also rejects a reserved target, so a drive-like
+    // component such as `C:foo` cannot make the `push` below replace the
+    // destination path and look outside it.
+    let relative = checked_hardlink_target(&target, strip_components)?;
     let mut source = root.to_path_buf();
     if let Some(parent) = relative.parent() {
         // A missing source is an error, never a reason to create its parents.
@@ -990,55 +971,8 @@ fn create_symlink(_target: &Path, _output: &Path) -> Result<()> {
     ))
 }
 
-#[cfg(windows)]
 fn is_reserved_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        let Component::Normal(value) = component else {
-            return false;
-        };
-        let value = value.to_string_lossy();
-        // `name:stream` writes an NTFS alternate data stream, and
-        // `dir::$INDEX_ALLOCATION` names the directory itself, so a colon
-        // never belongs in a member name.
-        if value.contains(':') {
-            return true;
-        }
-        let stem = value
-            .trim_end_matches([' ', '.'])
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        matches!(
-            stem.as_str(),
-            "CON"
-                | "PRN"
-                | "AUX"
-                | "NUL"
-                | "COM1"
-                | "COM2"
-                | "COM3"
-                | "COM4"
-                | "COM5"
-                | "COM6"
-                | "COM7"
-                | "COM8"
-                | "COM9"
-                | "LPT1"
-                | "LPT2"
-                | "LPT3"
-                | "LPT4"
-                | "LPT5"
-                | "LPT6"
-                | "LPT7"
-                | "LPT8"
-                | "LPT9"
-        )
-    })
-}
-#[cfg(not(windows))]
-fn is_reserved_path(_path: &Path) -> bool {
-    false
+    cfg!(windows) && is_windows_reserved_path(path)
 }
 
 fn validate_mtime_before_output(
@@ -1065,17 +999,6 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
-
-    #[test]
-    fn normalizes_and_strips_safe_paths() {
-        assert_eq!(
-            secure_relative_path(Path::new("./one/two/file"), 2).unwrap(),
-            Some(PathBuf::from("file"))
-        );
-        assert_eq!(secure_relative_path(Path::new("one"), 1).unwrap(), None);
-        assert!(secure_relative_path(Path::new("../file"), 0).is_err());
-        assert!(secure_relative_path(Path::new("/file"), 0).is_err());
-    }
 
     #[test]
     fn progress_reports_thresholds_and_boundaries() {

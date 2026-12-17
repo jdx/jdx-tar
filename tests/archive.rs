@@ -42,7 +42,7 @@ fn finish_header(block: &mut [u8; 512]) {
     block[148..156].copy_from_slice(sum.as_bytes());
 }
 
-#[cfg(all(unix, feature = "unpack"))]
+#[cfg(feature = "unpack")]
 fn link_header(name: &str, target: &str, kind: u8) -> [u8; 512] {
     let mut block = header(name, 0, kind);
     block[157..157 + target.len()].copy_from_slice(target.as_bytes());
@@ -709,4 +709,66 @@ fn rejects_oversized_truncated_and_invalid_sparse_inputs() {
     let mut entry = entries.next().unwrap().unwrap();
     let mut body = Vec::new();
     assert!(entry.read_to_end(&mut body).is_err());
+}
+
+#[cfg(all(unix, feature = "unpack"))]
+#[test]
+fn unpack_rejects_what_the_path_checks_reject() {
+    use jdx_tar::{check_directory_suffixes, checked_hardlink_target, checked_relative_path};
+
+    let cases: [(&str, [u8; 512]); 4] = [
+        ("absolute", header("/outside", 0, b'0')),
+        ("traversal", header("dir/../../outside", 0, b'0')),
+        ("file with directory suffix", header("dir/file/", 0, b'0')),
+        (
+            "hardlink target traversal",
+            link_header("link", "../outside", b'1'),
+        ),
+    ];
+    for (name, block) in cases {
+        let mut tar = Vec::new();
+        append_entry(&mut tar, block, b"");
+        terminate(&mut tar);
+
+        let mut archive = Archive::new(Cursor::new(tar.clone()));
+        let entry = archive.entries().unwrap().next().unwrap().unwrap();
+        let path = entry.path().unwrap();
+        let link = entry.header().link_name();
+        let pure = check_directory_suffixes(&path, entry.entry_type(), link.as_deref())
+            .and_then(|()| checked_relative_path(&path, 0))
+            .and_then(|_| match &link {
+                Some(target) if entry.entry_type() == EntryType::Hardlink => {
+                    checked_hardlink_target(target, 0).map(drop)
+                }
+                _ => Ok(()),
+            });
+        assert!(pure.is_err(), "{name} passed the path checks");
+
+        // `InvalidData` tells a path rejected by the checks apart from, say,
+        // a hard-link source that is missing (`NotFound`).
+        let temp = tempfile::tempdir().unwrap();
+        let err = Archive::new(Cursor::new(tar))
+            .unpack(temp.path(), &mut UnpackOptions::default())
+            .expect_err(name);
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{name}: {err}");
+    }
+}
+
+#[cfg(feature = "unpack")]
+#[test]
+fn hardlink_through_a_drive_like_directory_is_refused() {
+    // On Windows, pushing `C:foo` onto the destination would replace it, so
+    // the checks on the target's parents would look somewhere else.
+    let mut tar = Vec::new();
+    append_entry(&mut tar, header("a/file", 1, b'0'), b"x");
+    append_entry(&mut tar, link_header("link", "a/C:foo/file", b'1'), b"");
+    terminate(&mut tar);
+    let temp = tempfile::tempdir().unwrap();
+    let err = Archive::new(Cursor::new(tar))
+        .unpack(temp.path(), &mut UnpackOptions::default())
+        .unwrap_err();
+    if cfg!(windows) {
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    }
+    assert!(!temp.path().join("link").exists());
 }
