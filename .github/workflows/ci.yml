@@ -1,7 +1,25 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: Release commit to test
+        type: string
+      publish:
+        description: This commit is about to be published
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Runs on main aren't cancelled: a release starts from a commit that passed.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ inputs.ref || github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -9,8 +27,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libarchive-tools
       - run: cargo fmt --check
@@ -25,8 +47,107 @@ jobs:
   # there with `ErrorKind::Unsupported`.
   wasm32:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo clippy --lib --no-default-features --target wasm32-unknown-unknown -- -D warnings
       - run: cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
+
+  semver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The baseline below is the merge commit's base-branch parent.
+          fetch-depth: 0
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      # The version is only raised on the release branch, so a pull request is
+      # compared with its base branch, and its title says how big the change may
+      # be. The checkout is the merge commit, and its first parent is the base.
+      # Additions aren't reported under any title: they break nobody.
+      #
+      # The title comes from GitHub, not from the event: after changing it, it's
+      # enough to repeat this job. If it's changed again later, the check before
+      # the release still finds the change.
+      - name: Read the size of the change from the title
+        id: title
+        if: github.event_name == 'pull_request'
+        run: |
+          title=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .title)
+          breaking='^[a-z]+(\([^)]*\))?!: '
+          feature='^feat(\([^)]*\))?: '
+          if [[ $title =~ $breaking ]]; then
+            echo "The title says that this breaks something, so there is nothing to check."
+          elif [[ $title =~ $feature ]]; then
+            echo "release-type=minor" >>"$GITHUB_OUTPUT"
+          else
+            echo "release-type=patch" >>"$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+      - name: Check that the title allows the API changes
+        if: steps.title.outputs.release-type
+        uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
+        with:
+          baseline-rev: HEAD^1
+          feature-group: all-features
+          release-type: ${{ steps.title.outputs.release-type }}
+      # The version of a release comes from the commit messages. This compares it
+      # with the newest version on crates.io, in case one of them left something
+      # out. Not once the release is out: a conflict with main may have brought in
+      # changes for the next one.
+      - name: Check that the version of the release allows its API changes
+        if: inputs.publish
+        uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
+        with:
+          feature-group: all-features
+
+  # Aggregator that required-status-checks can target. If any upstream job
+  # failed or was skipped, this job fails so branch protection only needs one
+  # stable check name.
+  final:
+    needs:
+      - test
+      - wasm32
+      - semver
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    # Run on success or upstream failure but skip when the workflow is cancelled
+    # — `always()` would override `cancel-in-progress` and waste a runner.
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Gate on upstream job results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          failed = False
+          for name, data in sorted(needs.items()):
+              result = data.get("result", "unknown")
+              if result == "success":
+                  print(f"::notice::{name}: {result}")
+              else:
+                  print(f"::error::{name}: {result}")
+                  failed = True
+
+          if failed:
+              print("One or more upstream jobs did not complete successfully.")
+              sys.exit(1)
+
+          print("All CI jobs completed successfully.")
+          PY
