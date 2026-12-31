@@ -11,7 +11,18 @@ documentation = "https://docs.rs/jdx-tar"
 readme = "README.md"
 keywords = ["tar", "archive", "sparse", "extract"]
 categories = ["compression", "filesystem"]
-exclude = ["tests/fixtures/**"]
+exclude = [
+    "tests/fixtures/**",
+    # Not part of the crate, so changes there don't need a release.
+    "/.claude",
+    "/.codex",
+    "/.entire",
+    "/.github",
+    "/.gitignore",
+    "/CLAUDE.md",
+    "/communique.toml",
+    "/renovate.json",
+]
 
 [features]
 default = ["unpack"]
