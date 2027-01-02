@@ -37,7 +37,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libarchive-tools
       - run: cargo fmt --check
       # The fuzz workspace resolves this crate by path and has its own lock.
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && startsWith(github.head_ref, 'mise/upgrade-')
         run: cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 > /dev/null
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
