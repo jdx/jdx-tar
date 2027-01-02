@@ -1,0 +1,13 @@
+min_version = "2026.12.23"
+
+[upgrade_prs]
+extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
+schedule = "friday"
+# Without required checks, automatic merging could skip CI.
+automerge = false
+
+[upgrade_prs.groups.fuzz]
+dir = "fuzz"
+cargo = ["*"]
+bump = true
+breaking = "separate"
