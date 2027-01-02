@@ -1,0 +1,17 @@
+min_version = "2026.12.23"
+
+[upgrade_prs]
+extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
+schedule = "friday"
+# Without required checks, automatic merging could skip CI.
+automerge = false
+
+[upgrade_prs.groups.fuzz]
+dir = "fuzz"
+cargo = ["*"]
+bump = true
+breaking = "separate"
+
+[tasks."upgrade:fuzz-lock"]
+description = "Refresh the fuzz workspace after root crate dependency changes"
+run = "cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1 > /dev/null"

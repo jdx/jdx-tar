@@ -21,7 +21,7 @@ exclude = [
     "/.gitignore",
     "/CLAUDE.md",
     "/communique.toml",
-    "/renovate.json",
+    "/mise.toml",
 ]
 
 [features]
